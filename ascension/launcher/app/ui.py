@@ -15,11 +15,11 @@ from .config import (ANISO_LEVELS, APP_NAME, ASPECTS, CONFIG_FILE, CONTROL_GROUP
     DEFAULTS, DISPLAY_MODES, ENTER_BUTTONS, FPS_CAPS, FPS_LIMIT, GAME_ID, GAME_WINDOWS, HERE, KEY_PRESETS, LOG_DIR, MAC,
     MP_MODES, mp_map_choices,
     ON_OFF, PAD_BUTTONS, PAD_CONTROLS, PAD_DEFAULTS, PRESETS, RENDERERS, RENDER_SCALES, ROOT, SCALE_FILTERS, SHARPEN_LEVELS, FSR_MODES, SHOT, VIBRANCE_LEVELS,
-    TK_KEYS, VERSION, VOICE_LANGUAGES, VSYNC_MODES, WINDOWS, WINDOW_SIZES, asset, fps_limit, fps_unlocked, key_label,
+    TK_KEYS, VERSION, VOICE_CHAT_SHOWN, VOICE_KEYS, VOICE_LANGUAGES, VOICE_MODES, VOICE_VOLUMES, VSYNC_MODES, WINDOWS, WINDOW_SIZES, asset, fps_limit, fps_unlocked, key_label,
     load_settings, merge_ingame,
     save_settings)
 from .game import (online_on, title_id as game_title_id, online_dropped_patches, play_exe, installed_exe, lan_discover, start_lan_server, stop_lan_server, lan_server_running, take_discord_join, all_mods, backup_list, close_gently, disc_info, disc_problem, disc_ps3_game, game_running, icon_file,
-    gigabytes, join_check, join_split, language_fallback, language_options, missing, prebuild_mods, prepare_game, release_disc, restore_saves, runtime_switches,
+    gigabytes, local_number, join_check, join_split, language_fallback, language_options, missing, prebuild_mods, prepare_game, release_disc, restore_saves, runtime_switches,
     save_dir, split_game_files, start_game, backup_saves, watch_saves, export_saves, import_saves,
     record_install, lost_save_plan, recover_save, mark_handled, any_game_running)
 from .config import RELEASE
@@ -28,6 +28,7 @@ from .music import Music
 from .native import mac_dock, register_font
 from . import social
 from . import updater
+texpack = None   # 0.2.1 release: no HD texture pack
 from . import widgets as W
 from .look import (ACCENT, ACCENT_HI, BG, CARD, GOLD, LINE, LOG_BG, LOG_FG, MUTED, OFF, PAGES, PANEL, TEXT, Look,
     translated)
@@ -671,6 +672,15 @@ class Launcher(Look):
                 for col, text in enumerate((tr(ps3), tr(pad), tr(action) if action else '')):
                     tk.Label(t, text=text, bg=PANEL, fg=TEXT if col < 2 else MUTED, font=(self.ui, 10)).grid(
                         row=r, column=col, sticky='w', padx=(0, self.px(30)), pady=1)
+        # GitHub issue 33 (2026-11-23): driver and vibration switches for pads that are found but do not move.
+        if self.has('PS3_PAD_RAWINPUT'):
+            self.check(f, 'pad_rawinput', tr('Alternative controller driver'),
+                       tr('Turn this on if the controller is found but does nothing in the game (some USB '
+                          'receivers, or two controllers at once). Restart the game after changing it.'))
+        if self.has('PS3_PAD_RUMBLE'):
+            self.check(f, 'pad_rumble', tr('Vibration'),
+                       tr('Off: the controller never vibrates. Can help a wireless controller that stops '
+                          'responding while it vibrates.'))
         self.section(f, tr('Keyboard'))
         if remap_keys:
             self.build_keyboard_tab(self.table_frame(f))
@@ -1514,6 +1524,28 @@ class Launcher(Look):
                    tr('Your Discord profile shows what you play (lobby, searching, the mode of the match), through '
                       'the Discord app on this PC. With a match code, friends get a Join button that fills in '
                       'your server and code for them. No Discord sign-in, nothing is sent to Discord while it is off.'))
+        # 2026-12-02: text and voice chat in the private party (while searching) and in the match; only the settings
+        # the online build reads are shown (and passed: game.chat_environment)
+        chat_sw = runtime_switches(play_exe(dict(self.s, online='1')))
+        if chat_sw & {'PS3_CHAT', 'PS3_VOICE_MODE', 'PS3_VOICE_VOLUME', 'PS3_VOICE_KEY'}:
+            self.section(f, tr('Chat'))
+        if 'PS3_CHAT' in chat_sw:
+            self.check(f, 'chat', tr('Text chat'),
+                       tr('Messages from your party or match show at the bottom left of the game. Keyboard: T (or the '
+                          'first free key, shown in the in-game menu) opens the chat line, Enter sends, Esc closes. '
+                          'Controllers only read. Also in the in-game menu (Chat).'))
+        if not VOICE_CHAT_SHOWN:   # 0.2.1: voice chat hidden (config.VOICE_CHAT_SHOWN)
+            chat_sw = chat_sw - {'PS3_VOICE_MODE', 'PS3_VOICE_VOLUME', 'PS3_VOICE_KEY'}
+        if 'PS3_VOICE_MODE' in chat_sw:
+            self.row(f, tr('Voice chat'), self.choice(f, 'voice_mode', VOICE_MODES),
+                     tr('Push-to-talk: you are heard while you hold the key below (controller: SELECT + L2). Open mic: '
+                        'always, while you are in a party or match.'))
+        if 'PS3_VOICE_VOLUME' in chat_sw:
+            self.row(f, tr('Voice volume'), self.choice(f, 'voice_volume', VOICE_VOLUMES),
+                     tr("How loud the other players' voices are."))
+        if 'PS3_VOICE_KEY' in chat_sw:
+            self.row(f, tr('Push-to-talk key'), self.choice(f, 'voice_key', VOICE_KEYS, width=34),
+                     tr('Automatic: V, or the first of B, N, M, Caps Lock that your keyboard controls leave free.'))
         self.section(f, tr('Private match'))
         self.row(f, tr('Match code'), self.ttk.Entry(f, textvariable=self.var('online_party'), width=14),
                  tr('Host: press New code, then Copy code and send it to your friends: it carries your server too '
@@ -1521,6 +1553,8 @@ class Launcher(Look):
                     'only with each other (Quick Match or a Game Mode pick). Empty: public matches.'))
         self.buttons(f, ((tr('New code'), self.online_new_code), (tr('Copy code'), self.online_copy_code),
                          (tr('Clear'), lambda: self.var('online_party').set(''))), top=6)
+        # 2026-12-02: a private match starts only when its leader (who made the code) presses Start in the game
+        self.note(f, tr('Private match: everyone presses Ready, then the leader presses Start.'), top=4)
         self.online_status = self.note(f, '', top=6)
         joined = take_discord_join(self.s)
         if joined:
@@ -1745,7 +1779,10 @@ class Launcher(Look):
                 self.online_status.configure(text=tr('New code {code}: send it to your friends.', code=code))
             else:
                 self.online_status.configure(text=tr('Could not get a code: {error}', error=err or code))
-        self.online_fetch('/api/party/new', done)
+        # 2026-12-02: ?id= makes this player the party's leader (the one who presses Start in a private match)
+        from urllib.parse import quote
+        name = (self.var('online_name').get() or '').strip()[:16]
+        self.online_fetch('/api/party/new' + ('?id=' + quote(name, safe='') if name else ''), done)
 
     def online_copy_code(self):
         from .game import split_invite
@@ -2184,7 +2221,6 @@ class Launcher(Look):
             text = tr('♪ Music: on') if self.music_on() else tr('♪ Music: off')
         self.music_label.configure(text=text)
 
-    # ---- actions ----------------------------------------------------------------------------
     def log_path(self):
         return LOG_DIR / 'last_run.log'
 
@@ -2277,6 +2313,13 @@ class Launcher(Look):
                      'on for single player).', n=len(dropped))
         else:
             msg = tr('Game running… the log is in Advanced → Log.')
+        pack = None   # 0.2.1 release: no HD texture pack; what prepare_game did with the HD texture pack (no new look at the folder here)
+        if pack == 'on':
+            msg += ' ' + tr('HD texture pack on.')
+        elif pack == 'missing':
+            msg += ' ' + tr('The HD texture pack folder was not found: playing without it.')
+        elif pack == 'unsupported':
+            msg += ' ' + tr('HD texture pack ignored: this version of the game cannot read it.')
         # 2026-11-18: the old EU-disc-only online note was removed: the game exe's
         # switch 3 (mpnet.c, func_0032760C) gives EU and US discs the same multiplayer data value since 0.1.35.
         self.refresh_status(msg)
@@ -2494,6 +2537,17 @@ class Launcher(Look):
             self.join_stop.set()             # the join deletes its unfinished file; the window is pumped
             end = time.time() + 15           # meanwhile, since the join's thread may be waiting on it
             while joining.is_alive() and time.time() < end:
+                self.root.update()
+                time.sleep(0.05)
+        copying = getattr(self, 'texpack_job', None)
+        if copying and copying.is_alive():
+            if not self.messagebox.askyesno(APP_NAME, tr('An HD texture pack is still being copied. Close anyway? '
+                                                         'Import it again later to go on where it stopped.')):
+                return
+            self.closing_texpack = True
+            self.texpack_stop.set()          # the copy deletes its unfinished file
+            end = time.time() + 15
+            while copying.is_alive() and time.time() < end:
                 self.root.update()
                 time.sleep(0.05)
         if self.patch_proc:

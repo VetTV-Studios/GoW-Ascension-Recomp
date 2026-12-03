@@ -9,8 +9,9 @@
  *      camera of the first EQUAL draw (clip = M * world in vertex constants 264..267, as FSR3 reads it) and
  *      an occlusion term is computed at half the host resolution (12 samples on a spiral, SAO-style);
  *   2. a depth-aware 3x3 blur at full resolution multiplies the scene target by it (blend: dst * src).
- * Switches: LD_AO_RADIUS=<world units> (default 0.6), LD_AO_STRENGTH=<0..300 %> (default 100),
- * LD_AO_SHOW=1 (test only: the scene target shows the occlusion alone, white = none). */
+ * Switches: LD_AO_RADIUS=<world units> (default 1.5), LD_AO_STRENGTH=<0..300 %> (default 100; 200 until 11-23),
+ * LD_AO_SHOW=1 (test only: the scene target shows the occlusion alone, white = none),
+ * LD_AO_SRC=<file> (test only: the shader text from a file). */
 
 static struct {
     int on;                          /* -1: not read yet */
@@ -37,7 +38,9 @@ static int ld_ao_on(void)
         s_ao.on = e && e[0] == '1';
         /* defaults from the rooftop A/B (2026-11-15): 0.6 / 100 % was hardly visible at the game's camera distances */
         e = getenv("LD_AO_RADIUS");   s_ao.radius = e && atof(e) > 0.0 ? (float)atof(e) : 1.5f;
-        e = getenv("LD_AO_STRENGTH"); s_ao.strength = e ? (float)atof(e) / 100.0f : 2.0f;
+        /* 2026-11-23: 100 % (was 200 %) with the new occlusion term (horizon bias, thickness fade): 200 % drew dark
+         * lines and dots on characters (tester shots, the opening's chained Kratos) */
+        e = getenv("LD_AO_STRENGTH"); s_ao.strength = e ? (float)atof(e) / 100.0f : 1.0f;
         if (s_ao.strength < 0.0f) s_ao.strength = 0.0f;
         if (s_ao.strength > 3.0f) s_ao.strength = 3.0f;
         e = getenv("LD_AO_SHOW");     s_ao.show = e && e[0] == '1';
@@ -64,42 +67,56 @@ static const char s_ao_src[] =
     "float2 su(float2 uv) { return uv / pp_uv.zw; }\n"   /* depth-copy uv -> scene uv */
     "float3 vpos(float2 uv, float z) { float l = lin(z); return float3((su(uv) * 2.0 - 1.0) * cam.zw * l, l); }\n"
     "float3 vat(float2 uv) { return vpos(uv, depth.SampleLevel(point_clamp, uv, 0.0).r); }\n"
+    "static const float bay[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };\n"
     "float4 occlusion(V i) : SV_Target {\n"
     "    uint w, h; depth.GetDimensions(w, h); float2 px = 1.0 / float2(w, h);\n"
     "    float z = depth.SampleLevel(point_clamp, i.uv, 0.0).r;\n"
     "    if (z >= 0.99999) return 1.0;\n"
     "    float3 p = vpos(i.uv, z);\n"
-    "    float3 dx1 = vat(i.uv + float2(px.x, 0)) - p, dx0 = p - vat(i.uv - float2(px.x, 0));\n"
-    "    float3 dy1 = vat(i.uv + float2(0, px.y)) - p, dy0 = p - vat(i.uv - float2(0, px.y));\n"
+    "    float3 dx1 = vat(i.uv + float2(3.0 * px.x, 0)) - p, dx0 = p - vat(i.uv - float2(3.0 * px.x, 0));\n"
+    "    float3 dy1 = vat(i.uv + float2(0, 3.0 * px.y)) - p, dy0 = p - vat(i.uv - float2(0, 3.0 * px.y));\n"
     "    float3 ddxp = abs(dx1.z) < abs(dx0.z) ? dx1 : dx0, ddyp = abs(dy1.z) < abs(dy0.z) ? dy1 : dy0;\n"
     "    float3 n = normalize(cross(ddyp, ddxp)); if (dot(n, p) > 0) n = -n;\n"
     "    float r = opt.x;\n"
     "    float2 rs = r / (p.z * cam.zw) * 0.5 * pp_uv.zw;\n"     /* the radius in uv units at this depth */
     "    if (max(rs.x, rs.y) < 2.0 * px.x) return 1.0;\n"
-    "    float a = frac(sin(dot(i.p.xy, float2(12.9898, 78.233))) * 43758.5453) * 6.2831853;\n"
+    /* 2026-11-23 (tester shots: black lines and dots on characters): a 4x4 interleaved pattern instead of white noise
+     * (apply's 4x4 blur removes it exactly), a horizon-angle bias (no self-shadowing dots on curved skin) and a
+     * thickness fade (thin things far in front, chains and arms, do not outline what is behind them). */
+    "    uint2 c4 = uint2(i.p.xy) & 3u;\n"
+    "    float b = (bay[c4.y * 4u + c4.x] + 0.5) / 16.0;\n"
+    "    float a = b * 6.2831853, j = frac(b * 7.0 + 0.37);\n"
     "    float sum = 0.0;\n"
     "    [unroll] for (int k = 0; k < 12; k++) {\n"
-    "        float t = (k + 0.5) / 12.0; float ang = a + k * 2.3999632;\n"
+    "        float t = (k + j) / 12.0; float ang = a + k * 2.3999632;\n"
     "        float2 o = float2(cos(ang), sin(ang)) * t * rs;\n"
     "        float3 q = vat(i.uv + o) - p;\n"
     "        float qq = dot(q, q), qn = dot(q, n);\n"
     "        float fall = saturate(1.0 - qq / (r * r));\n"
-    "        sum += fall * max(qn - 0.01 * p.z, 0.0) / (qq + 0.001 * r * r);\n"
+    "        float thick = saturate(1.0 - (-q.z - 0.5 * r) / (0.5 * r));\n"
+    "        sum += fall * thick * max(qn * rsqrt(qq + 1e-6 * r * r) - 0.2, 0.0);\n"
     "    }\n"
-    "    float ao = saturate(1.0 - opt.y * 2.0 * sum / 12.0);\n"
+    "    float ao = saturate(1.0 - opt.y * 1.25 * sum / 12.0);\n"
     "    return ao;\n"
     "}\n"
+    /* Joint bilateral upsample + blur: the 4x4 occlusion texels around this pixel, each weighted by how close the depth
+     * IT was made from is to this pixel's depth (no dark edge bleeding onto a nearer or farther surface); no distance
+     * weight, so the 4x4 pattern cancels exactly (a distance weight left a faint grid). Texels of another surface get no
+     * weight; with none left the pixel keeps its colour (never a dark fallback). The normal uses depth 3 px away on each
+     * side: 1 px picked up the depth buffer's steps as stripes. */
     "float4 apply(V i) : SV_Target {\n"
-    "    uint w, h; occ.GetDimensions(w, h); float2 ps = pp_uv.zw / float2(w, h);\n"
+    "    uint w, h; occ.GetDimensions(w, h); float2 wh = float2(w, h);\n"
     "    float lc = lin(depth.SampleLevel(point_clamp, i.uv, 0.0).r);\n"
+    "    float2 f = su(i.uv) * wh - 0.5; float2 base = floor(f);\n"
     "    float s = 0.0, ws = 0.0;\n"
-    "    [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++) {\n"
-    "        float2 u = i.uv + float2(x, y) * ps;\n"
-    "        float l = lin(depth.SampleLevel(point_clamp, u, 0.0).r);\n"
-    "        float wt = exp(-abs(l - lc) / (0.03 * lc + 1e-4));\n"
-    "        s += occ.SampleLevel(linear_clamp, su(u), 0.0).r * wt; ws += wt;\n"
+    "    [unroll] for (int y = -1; y <= 2; y++) [unroll] for (int x = -1; x <= 2; x++) {\n"
+    "        float2 tc = clamp(base + float2(x, y), 0.0, wh - 1.0);\n"
+    "        float2 d = tc - f;\n"
+    "        float l = lin(depth.SampleLevel(point_clamp, (tc + 0.5) / wh * pp_uv.zw, 0.0).r);\n"
+    "        float wt = exp(-abs(l - lc) / (0.015 * lc + 1e-4));\n"
+    "        s += occ.Load(int3(tc, 0)).r * wt; ws += wt;\n"
     "    }\n"
-    "    float ao = ws > 0 ? s / ws : 1.0;\n"
+    "    float ao = ws > 1e-3 ? s / ws : 1.0;\n"
     "    if (opt.z > 0.5) return float4(ao.xxx, 0.0);\n"   /* SHOW: with the blend below, replaces rgb */
     "    return float4(ao.xxx, 1.0);\n"
     "}\n";
@@ -145,9 +162,21 @@ static int ld_ao_shaders(void)
     if (s_ao.vs_ps[1] == (ID3DBlob*)1) return 0;
     if (s_ao.vs_ps[1]) return 1;
     s_ao.vs_ps[1] = (ID3DBlob*)1;
-    ID3DBlob* vs = ld_pp_compile(s_ao_src, sizeof s_ao_src - 1u, "pp_ao", "vs", "vs_5_0");
-    ID3DBlob* o = vs ? ld_pp_compile(s_ao_src, sizeof s_ao_src - 1u, "pp_ao", "occlusion", "ps_5_0") : NULL;
-    ID3DBlob* a = o ? ld_pp_compile(s_ao_src, sizeof s_ao_src - 1u, "pp_ao", "apply", "ps_5_0") : NULL;
+    /* LD_AO_SRC=<file> (testing only): the shader text from that file instead of s_ao_src (same entry points). */
+    const char* src = s_ao_src; size_t len = sizeof s_ao_src - 1u; char* file_src = NULL;
+    { const char* e = getenv("LD_AO_SRC");
+      FILE* fp = e && *e ? fopen(e, "rb") : NULL;
+      if (fp) {
+          fseek(fp, 0, SEEK_END); const long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+          if (n > 0 && n < (1L << 20) && (file_src = (char*)malloc((size_t)n)) != NULL && fread(file_src, 1, (size_t)n, fp) == (size_t)n) {
+              src = file_src; len = (size_t)n; fprintf(stderr, "[ao] shader text from LD_AO_SRC (%ld bytes)%c", n, 10);
+          }
+          fclose(fp);
+      } else if (e && *e) fprintf(stderr, "[ao] LD_AO_SRC not readable: built-in shader%c", 10); }
+    ID3DBlob* vs = ld_pp_compile(src, len, "pp_ao", "vs", "vs_5_0");
+    ID3DBlob* o = vs ? ld_pp_compile(src, len, "pp_ao", "occlusion", "ps_5_0") : NULL;
+    ID3DBlob* a = o ? ld_pp_compile(src, len, "pp_ao", "apply", "ps_5_0") : NULL;
+    free(file_src);
     if (!a) { fprintf(stderr, "[ao] shaders failed: off%c", 10); s_ao.on = 0; return 0; }
     s_ao.vs_ps[0] = vs;   /* the vertex shader (ld_ao_pipeline reads it from here) */
     s_ao_vsblob = o;      /* the occlusion pixel shader */

@@ -25,6 +25,14 @@
 volatile long g_pad_menu_enabled;     /* the renderer's menu exists (set once by it) */
 volatile long g_pad_menu_block;       /* 1 while the panel is open */
 volatile long g_pad_menu_hold_req;    /* SELECT was held alone long enough; the menu takes it */
+/* private match (2026-12-02): while the party panel shows (g_pad_party_combo, set by the renderer), SELECT then L1 =
+ * Ready, SELECT then R1 = Start. The game sees neither button of such a chord (held back until all are let go). */
+volatile long g_pad_party_combo;
+volatile long g_pad_party_req;        /* 1 Ready, 2 Start: the renderer takes it */
+/* voice chat (2026-12-02): while push-to-talk is on (g_pad_voice_combo, set by the renderer), SELECT + L2 held = talk
+ * (g_pad_voice_ptt, 1 while both are held). The game sees neither button of that chord. */
+volatile long g_pad_voice_combo;
+volatile long g_pad_voice_ptt;
 static volatile long s_pm_wait;       /* panel closed, waiting for every button to be released */
 static volatile long s_pm_last_btn, s_pm_last_lx = 128, s_pm_last_ly = 128;
 static volatile unsigned long long s_pm_last_ms, s_pm_close_ms;
@@ -32,7 +40,8 @@ static volatile long long s_pm_neutral, s_pm_neutral_input, s_pm_wait_reads, s_p
 static volatile long s_pm_back_ms = -1;
 static long s_pm_hold_ms = -1;
 /* SELECT held back (see the top): 0 nothing, 1 down alone and held back, 2 the hold fired (held back until it is let
- * go), 3 handed on as it is until it is let go. The tap handed to the game: reads left / until / given up at. */
+ * go), 3 handed on as it is until it is let go, 4 a private-match chord (SELECT, L1, R1 held back until all are let
+ * go). The tap handed to the game: reads left / until / given up at. */
 static int s_pm_sel, s_pm_autopause = -1;
 static unsigned s_pm_prev_btn;
 static unsigned long long s_pm_sel_since, s_pm_sel_seen, s_pm_tap_until, s_pm_tap_expire;
@@ -144,6 +153,7 @@ static void pad_menu_gate(CellPadData* d)
             d->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = 128; d->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = 128;
             d->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = 128;  d->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 128;
             for (int k = CELL_PAD_BTN_OFFSET_PRESS_RIGHT; k <= CELL_PAD_BTN_OFFSET_PRESS_R2; k++) d->button[k] = 0;
+            g_pad_voice_ptt = 0;   /* the panel is open: no push-to-talk from the pad */
             /* the pause press of the hold that opened the panel: SELECT alone, nothing else */
             if (pad_menu_tap_due(now)) { d->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = CELL_PAD_CTRL_SELECT & 0xFF; if (s_pm_tap_reads > 0) s_pm_tap_reads--;
                                          s_pm_neutral--; if (input) s_pm_neutral_input--; s_pm_pause_reads++; }
@@ -157,7 +167,10 @@ static void pad_menu_gate(CellPadData* d)
     const unsigned sel = CELL_PAD_CTRL_SELECT;
     int withhold = 0;
     if (s_pm_sel == 0 && (btn & sel) && !(s_pm_prev_btn & sel)) {
-        if (btn == sel) { s_pm_sel = 1; s_pm_sel_since = now; s_pm_sel_seen = now; } else s_pm_sel = 3;
+        /* SELECT pressed together with L1 / R1 while the party panel shows: the chord below, in this same read */
+        if (btn == sel || (g_pad_party_combo && !(btn & ~(sel | CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_R1))) ||
+            (g_pad_voice_combo && !(btn & ~(sel | CELL_PAD_CTRL_L2)))) {
+            s_pm_sel = 1; s_pm_sel_since = now; s_pm_sel_seen = now; } else s_pm_sel = 3;
     }
     if (s_pm_sel == 1) {
         if (s_pm_hold_ms < 0) { const char* e = getenv("LD_MENU_HOLD_MS"); s_pm_hold_ms = e ? atol(e) : 500; if (s_pm_hold_ms < 100) s_pm_hold_ms = 100; }
@@ -181,6 +194,22 @@ static void pad_menu_gate(CellPadData* d)
                     g_pad_menu_hold_req = 1;
                 }
             }
+        } else if ((btn & sel) && g_pad_party_combo && (btn & (CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_R1)) &&
+                   !(btn & ~(sel | CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_R1))) {
+            s_pm_sel = 4;                                 /* SELECT then L1 / R1: Ready / Start, never the game's */
+            withhold = 2;
+            if (!(s_host_state[0].buttons & sel) || pad_host_window_focused()) {
+                InterlockedOr(&g_pad_party_req, (btn & CELL_PAD_CTRL_L1) ? 1 : 2);
+                printf("[menu] SELECT+%s: private match %s\n", (btn & CELL_PAD_CTRL_L1) ? "L1" : "R1", (btn & CELL_PAD_CTRL_L1) ? "Ready" : "Start");
+                fflush(stdout);
+            }
+        } else if ((btn & sel) && g_pad_voice_combo && (btn & CELL_PAD_CTRL_L2) && !(btn & ~(sel | CELL_PAD_CTRL_L2))) {
+            s_pm_sel = 5;                                 /* SELECT + L2: push-to-talk while both are held */
+            withhold = 3;
+            if (!(s_host_state[0].buttons & sel) || pad_host_window_focused()) {
+                if (!g_pad_voice_ptt) { printf("[menu] SELECT+L2: push-to-talk\n"); fflush(stdout); }
+                g_pad_voice_ptt = 1;
+            }
         } else if (btn & sel) s_pm_sel = 3;               /* another button joined: not for the menu, handed on as it is */
         else {                                            /* let go early: a tap, handed on now */
             s_pm_sel = 0;
@@ -190,10 +219,23 @@ static void pad_menu_gate(CellPadData* d)
         s_pm_sel_seen = now;
     } else if (s_pm_sel == 2) { if (btn & sel) withhold = 1; else s_pm_sel = 0; }
     else if (s_pm_sel == 3) { if (!(btn & sel)) s_pm_sel = 0; }
+    else if (s_pm_sel == 4) { if (btn & (sel | CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_R1)) withhold = 2; else s_pm_sel = 0; }
+    else if (s_pm_sel == 5) {                             /* push-to-talk: talk while both are held, withheld until all are up */
+        if (!((btn & sel) && (btn & CELL_PAD_CTRL_L2))) g_pad_voice_ptt = 0;
+        if (btn & (sel | CELL_PAD_CTRL_L2)) withhold = 3; else s_pm_sel = 0;
+    }
     s_pm_prev_btn = btn;
     if (withhold) {
         s_pm_sel_withheld++;
         if (has) d->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(sel & 0xFF);
+        if (has && withhold == 2) {   /* the chord's L1 / R1 too (DIGITAL2 holds bits 8..15) */
+            d->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~(((CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_R1) >> 8) & 0xFF);
+            d->button[CELL_PAD_BTN_OFFSET_PRESS_L1] = 0; d->button[CELL_PAD_BTN_OFFSET_PRESS_R1] = 0;
+        }
+        if (has && withhold == 3) {   /* the push-to-talk chord's L2 too */
+            d->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((CELL_PAD_CTRL_L2 >> 8) & 0xFF);
+            d->button[CELL_PAD_BTN_OFFSET_PRESS_L2] = 0;
+        }
         return;
     }
     if (pad_menu_tap_due(now)) {

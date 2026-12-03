@@ -92,7 +92,7 @@ PPU-5842e8bc5420b6d10eee4cf24243e7d8647e477d:
   "Offline Multiplayer: skip the tutorial":
     Games: *gowa_100_title
     Author: "GoW Ascension PC port"
-    Notes: "For Offline Multiplayer. A new multiplayer profile starts with the multiplayer tutorial, and it comes back on every visit until it has been finished once. With this on, the lobby opens straight away instead, and the profile is saved after your first match (the tutorial stays marked as not done; turn this off again to play it). Use it if you have played the tutorial before or it keeps coming back. Off by default."
+    Notes: "For Offline Multiplayer. A new multiplayer profile starts with the multiplayer tutorial, and it comes back on every visit until it has been finished once. With this on, the lobby opens straight away instead, and the profile is saved after your first match (the tutorial stays marked as not done; turn this off again to play it). Use it if you have played the tutorial before or it keeps coming back. On by default since 0.2.1, and allowed online (it only changes the lobby, not the fight)."
     Patch Version: 1.0
     Patch:
       - [ be32, 0x00105980, 0x3BE00000 ]   # lobby func_00105210 tutorial check: xori r31,r3,1 (flag [0x83CFE2] or profile +0xC "tutorial complete" == 0; the flag is .bss and only ever cleared, at 0x105A3C) -> li r31,0: never forced; the and/bne at 0x10598C-0x105994 then takes the normal lobby path 0x105A90 (orig 687F0001)

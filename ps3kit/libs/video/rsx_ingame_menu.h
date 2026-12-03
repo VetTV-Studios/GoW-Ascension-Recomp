@@ -15,6 +15,8 @@
  *                           the path and takes the file in. Unset: nothing is written (the panel says so).
  *   LD_MENU_LANG=<en|es|pt-BR>  the panel's language (the launcher passes its own; default English)
  *   LD_MENU_AUTOPAUSE=0     holding SELECT does not hand the game a pause press (cellPad_menu.h)
+ *   LD_PARTY_PANEL=0        private match (2026-12-02): no party panel and no Ready / Start keys (the Multiplayer
+ *                           category's rows still work)
  *   LD_MENU_SCRIPT=<list>   tests: "t=80:open,t=82:shot,t=84:down,t=85:right,t=90:set:sharpen=0,t=110:close"
  *                           (',' or ';' between events; t = seconds since the first frame; actions open close up
  *                           down left right ok shot set:<key>=<value> sel:<key> lang:<code>). With a script the
@@ -43,6 +45,7 @@ void cellPad_menu_read(unsigned* buttons, int* lx, int* ly);
 void cellPad_menu_counters(long long* neutral, long long* with_input, long long* wait_reads, long long* passed,
                            long long* passed_input, long* back_ms);
 int cellPad_menu_game_paused(void);
+extern volatile long g_pad_party_combo, g_pad_party_req;   /* private match: SELECT+L1 / SELECT+R1 (cellPad_menu.h) */
 void cellPad_menu_select_counters(long long* withheld, long long* taps, long long* pauses, long long* holds, long* last_pause,
                                   long long* pause_reads);
 void cellGcm_set_flip_pace(double fps);
@@ -57,7 +60,29 @@ int ld_menu_patch_set_none(const char* name, int on) { (void)name; (void)on; ret
 #pragma comment(linker, "/alternatename:ascension_patch_set=ld_menu_patch_set_none")
 
 static int ld_fgui_usable(void);   /* ovl3: the overlay's own layer under frame generation (below) */
-enum { MR_FSR, MR_SMAA, MR_SHARP, MR_VIB, MR_VSYNC, MR_CAP, MR_PERF, MR_RS, MR_ANISO, MR_SHADOW, MR_N };
+#include "../network/mpnet.h"       /* private match (2026-12-02): Ready / Start, the party panel */
+/* Voice chat (2026-12-02): the contract with libs/audio/cellVoice.c (declared there in cellVoice.h). A build without
+ * them links the do-nothing stand-ins below (voice_status 4 = no microphone), as ascension_patch_set does. */
+void voice_cfg_mode(int mode);      /* 0 off, 1 push-to-talk, 2 open mic */
+void voice_cfg_volume(int pct);     /* 0..200 playback */
+void voice_ptt(int down);           /* push-to-talk key state */
+int  voice_status(void);            /* bit0 my mic sending now, bit1 someone else talking now, bit2 no mic found */
+void ld_voice_cfg_mode_none(int mode) { (void)mode; }
+void ld_voice_cfg_volume_none(int pct) { (void)pct; }
+void ld_voice_ptt_none(int down) { (void)down; }
+int  ld_voice_status_none(void) { return 4; }
+#pragma comment(linker, "/alternatename:voice_cfg_mode=ld_voice_cfg_mode_none")
+#pragma comment(linker, "/alternatename:voice_cfg_volume=ld_voice_cfg_volume_none")
+#pragma comment(linker, "/alternatename:voice_ptt=ld_voice_ptt_none")
+#pragma comment(linker, "/alternatename:voice_status=ld_voice_status_none")
+/* Text chat (2026-12-02): typing goes to the chat line (rsx_host_window.h WM_CHAR ring), not to the game's keyboard
+ * pad (cellPad.c g_pad_kb_block); SELECT + L2 = push-to-talk on the controller (cellPad_menu.h). */
+extern volatile long g_pad_kb_block, g_pad_voice_combo, g_pad_voice_ptt;
+__declspec(selectany) volatile long g_rsx_chat_typing;
+__declspec(selectany) volatile long g_rsx_chat_q_w, g_rsx_chat_q_r;
+__declspec(selectany) volatile unsigned short g_rsx_chat_q[64];
+enum { MR_FSR, MR_SMAA, MR_SHARP, MR_VIB, MR_VSYNC, MR_CAP, MR_PERF, MR_RS, MR_ANISO, MR_SHADOW, MR_PREADY, MR_PSTART,
+       MR_CHAT, MR_VMODE, MR_VVOL, MR_N };
 typedef struct { const char* val; const char* text; } ld_menu_choice;
 /* The launcher's keys and values (launcher/app/config.py: FSR_MODES, ON_OFF, SHARPEN_LEVELS, VIBRANCE_LEVELS,
  * FPS_CAPS, RENDER_SCALES, ANISO_LEVELS); the texts are short forms of the launcher's. */
@@ -77,6 +102,13 @@ int cellPad_no_shadows(void);            /* libs/input/cellPad.c: PS3_NO_SHADOWS
 void cellPad_set_no_shadows(int on);
 int cellPad_no_shadows_ok(void);         /* 0: the word is not 0/1 (another eboot): the row is grey */
 static const ld_menu_choice k_menu_aniso[] = { {"0", "The game's"}, {"2", "2x"}, {"4", "4x"}, {"8", "8x"}, {"16", "16x"} };
+/* private match: Ready is a switch, Start a press; neither is a saved setting (ld_menu_change) */
+static const ld_menu_choice k_menu_pstart[] = { {"go", "Start"} };
+/* chat (2026-12-02): the launcher's keys chat / voice_mode / voice_volume (config.py VOICE_MODES, VOICE_VOLUMES) */
+static const ld_menu_choice k_menu_vmode[] = { {"0", "Off"}, {"1", "Push-to-talk"}, {"2", "Open mic"} };
+static const ld_menu_choice k_menu_vvol[] = { {"0", "0%"}, {"50", "50%"}, {"100", "100%"}, {"150", "150%"}, {"200", "200%"} };
+static const char* ld_chat_key_name(void);   /* the chat box (below): its keys */
+static const char* ld_ptt_key_name(void);
 
 typedef struct {
     const char* label; const char* key; const ld_menu_choice* ch; int n;
@@ -357,6 +389,174 @@ static const ld_menu_tr k_menu_tr[] = {   /* generated by host/ovl/tools/ovl4_tr
     { "Not available: this game version has no shadow switch.",
       "No disponible: esta versi\xC3\xB3n del juego no tiene este interruptor.",
       "Indispon\xC3\xADvel: esta vers\xC3\xA3o do jogo n\xC3\xA3o tem esta op\xC3\xA7\xC3\xA3o." },
+    /* private match (2026-12-02); written by hand */
+    { "Multiplayer",
+      "Multijugador",
+      "Multijogador" },
+    { "Ready",
+      "Listo",
+      "Pronto" },
+    { "Start",
+      "Iniciar",
+      "Iniciar" },
+    { "Start match (leader)",
+      "Iniciar partida (l\xC3\xAD" "der)",
+      "Iniciar partida (l\xC3\xAD" "der)" },
+    { "Leader",
+      "L\xC3\xAD" "der",
+      "L\xC3\xAD" "der" },
+    { "Leader only",
+      "Solo el l\xC3\xAD" "der",
+      "S\xC3\xB3 o l\xC3\xAD" "der" },
+    { "Not yet",
+      "Todav\xC3\xAD" "a no",
+      "Ainda n\xC3\xA3o" },
+    { "Cross / Enter",
+      "Cruz / Intro",
+      "X / Enter" },
+    { "Only during a private match search (party code).",
+      "Solo al buscar una partida privada (c\xC3\xB3" "digo de grupo).",
+      "S\xC3\xB3 durante a busca de uma partida privada (c\xC3\xB3" "digo do grupo)." },
+    { "Private match: everyone presses Ready, then the leader presses Start.",
+      "Partida privada: todos pulsan Listo y luego el l\xC3\xAD" "der pulsa Iniciar.",
+      "Partida privada: todos apertam Pronto, depois o l\xC3\xAD" "der aperta Iniciar." },
+    { "Waiting for the leader to start the match",
+      "Esperando a que el l\xC3\xAD" "der inicie la partida",
+      "Aguardando o l\xC3\xAD" "der iniciar a partida" },
+    { "Waiting for everyone to be ready",
+      "Esperando a que todos est\xC3\xA9n listos",
+      "Aguardando todos ficarem prontos" },
+    { "Everyone is ready",
+      "Todos est\xC3\xA1n listos",
+      "Todos est\xC3\xA3o prontos" },
+    { "Party (leader: %s)",
+      "Grupo (l\xC3\xAD" "der: %s)",
+      "Grupo (l\xC3\xAD" "der: %s)" },
+    { "%s: Ready",
+      "%s: Listo",
+      "%s: Pronto" },
+    { "%s: Start match",
+      "%s: Iniciar partida",
+      "%s: Iniciar partida" },
+    { "You are ready",
+      "Est\xC3\xA1s listo",
+      "Voc\xC3\xAA est\xC3\xA1 pronto" },
+    { "You are not ready",
+      "No est\xC3\xA1s listo",
+      "Voc\xC3\xAA n\xC3\xA3o est\xC3\xA1 pronto" },
+    { "Starting the match...",
+      "Iniciando la partida...",
+      "Iniciando a partida..." },
+    { "Search for a match first",
+      "Primero busca una partida",
+      "Procure uma partida primeiro" },
+    { "Only the leader can start the match",
+      "Solo el l\xC3\xAD" "der puede iniciar la partida",
+      "S\xC3\xB3 o l\xC3\xAD" "der pode iniciar a partida" },
+    { "The server did not answer",
+      "El servidor no respondi\xC3\xB3",
+      "O servidor n\xC3\xA3o respondeu" },
+    { "The server refused it",
+      "El servidor lo rechaz\xC3\xB3",
+      "O servidor recusou" },
+    /* the server's reasons (mpnet.c party_reason) */
+    { "Need %d players",
+      "Se necesitan %d jugadores",
+      "S\xC3\xA3o necess\xC3\xA1rios %d jogadores" },
+    { "Too many players (max %d)",
+      "Demasiados jugadores (m\xC3\xA1x. %d)",
+      "Jogadores demais (m\xC3\xA1x. %d)" },
+    { "The leader is not searching",
+      "El l\xC3\xAD" "der no est\xC3\xA1 buscando",
+      "O l\xC3\xAD" "der n\xC3\xA3o est\xC3\xA1 procurando" },
+    { "The players picked different modes",
+      "Los jugadores eligieron modos distintos",
+      "Os jogadores escolheram modos diferentes" },
+    { "An older game version is in the party: it starts by itself",
+      "Hay una versi\xC3\xB3n antigua del juego en el grupo: empieza sola",
+      "H\xC3\xA1 uma vers\xC3\xA3o antiga do jogo no grupo: come\xC3\xA7" "a sozinha" },
+    { "Wait a moment",
+      "Espera un momento",
+      "Aguarde um momento" },
+    { "Not in a private party",
+      "No est\xC3\xA1s en un grupo privado",
+      "Voc\xC3\xAA n\xC3\xA3o est\xC3\xA1 em um grupo privado" },
+    /* chat (2026-12-02): text chat, voice chat, the chat box */
+    { "Chat",
+      "Chat",
+      "Chat" },
+    { "Text chat",
+      "Chat de texto",
+      "Chat de texto" },
+    { "Voice chat",
+      "Chat de voz",
+      "Chat de voz" },
+    { "Voice volume",
+      "Volumen de voz",
+      "Volume da voz" },
+    { "Push-to-talk",
+      "Pulsar para hablar",
+      "Apertar para falar" },
+    { "Open mic",
+      "Micr\xC3\xB3" "fono abierto",
+      "Microfone aberto" },
+    { "Only online (community server).",
+      "Solo en l\xC3\xAD" "nea (servidor de la comunidad).",
+      "S\xC3\xB3" " online (servidor da comunidade)." },
+    { "Messages from your party or match show bottom left. %s opens the chat line (keyboard); Enter sends, Esc closes.",
+      "Los mensajes de tu grupo o partida aparecen abajo a la izquierda. %s abre la l\xC3\xAD" "nea de chat (teclado); Intro env\xC3\xAD" "a, Esc cierra.",
+      "As mensagens do seu grupo ou partida aparecem embaixo \xC3\xA0" " esquerda. %s abre a linha de chat (teclado); Enter envia, Esc fecha." },
+    { "Text chat is off: no messages are shown or sent.",
+      "El chat de texto est\xC3\xA1" " desactivado: no se muestran ni env\xC3\xAD" "an mensajes.",
+      "O chat de texto est\xC3\xA1" " desligado: nenhuma mensagem \xC3\xA9" " mostrada ou enviada." },
+    { "Push-to-talk: hold %s (keyboard) or SELECT + L2 (controller).",
+      "Pulsar para hablar: mant\xC3\xA9" "n %s (teclado) o SELECT + L2 (mando).",
+      "Apertar para falar: segure %s (teclado) ou SELECT + L2 (controle)." },
+    { "Open mic: what your microphone hears is sent while you are in a party or match.",
+      "Micr\xC3\xB3" "fono abierto: se env\xC3\xAD" "a lo que oye tu micr\xC3\xB3" "fono mientras est\xC3\xA1" "s en un grupo o partida.",
+      "Microfone aberto: o que o seu microfone capta \xC3\xA9" " enviado enquanto voc\xC3\xAA" " est\xC3\xA1" " em um grupo ou partida." },
+    { "Voice chat is off.",
+      "El chat de voz est\xC3\xA1" " desactivado.",
+      "O chat de voz est\xC3\xA1" " desligado." },
+    { "No microphone found.",
+      "No se encontr\xC3\xB3" " ning\xC3\xBA" "n micr\xC3\xB3" "fono.",
+      "Nenhum microfone encontrado." },
+    { "How loud the other players' voices are.",
+      "El volumen de las voces de los dem\xC3\xA1" "s jugadores.",
+      "O volume da voz dos outros jogadores." },
+    { "This server has no text chat.",
+      "Este servidor no tiene chat de texto.",
+      "Este servidor n\xC3\xA3" "o tem chat de texto." },
+    { "Enter: send   Esc: close",
+      "Intro: enviar   Esc: cerrar",
+      "Enter: enviar   Esc: fechar" },
+    { "Party chat",
+      "Chat del grupo",
+      "Chat do grupo" },
+    { "Match chat",
+      "Chat de la partida",
+      "Chat da partida" },
+    { "Not in a party or match",
+      "No est\xC3\xA1" "s en un grupo ni en una partida",
+      "Voc\xC3\xAA" " n\xC3\xA3" "o est\xC3\xA1" " em um grupo nem em uma partida" },
+    { "not in a party or match",
+      "No est\xC3\xA1" "s en un grupo ni en una partida",
+      "Voc\xC3\xAA" " n\xC3\xA3" "o est\xC3\xA1" " em um grupo nem em uma partida" },
+    { "You are muted in chat",
+      "Est\xC3\xA1" "s silenciado en el chat",
+      "Voc\xC3\xAA" " est\xC3\xA1" " silenciado no chat" },
+    { "Slow down",
+      "M\xC3\xA1" "s despacio",
+      "Mais devagar" },
+    { "Talking",
+      "Hablando",
+      "Falando" },
+    { "Voice",
+      "Voz",
+      "Voz" },
+    { "No microphone",
+      "Sin micr\xC3\xB3" "fono",
+      "Sem microfone" },
 };
 static const char* ML(const char* en)
 {
@@ -364,6 +564,14 @@ static const char* ML(const char* en)
     for (size_t i = 0; i < sizeof k_menu_tr / sizeof k_menu_tr[0]; i++)
         if (!strcmp(k_menu_tr[i].en, en)) return s_menu.lang == 1 ? k_menu_tr[i].es : k_menu_tr[i].pt;
     return en;
+}
+/* private match: a server reason or answer (mpnet.c) in the panel's language; "Need %d players" keeps its number */
+static const char* ld_party_tr(const char* en, char* buf, size_t n)
+{
+    int k = 0;
+    if (sscanf(en, "Need %d players", &k) == 1) { snprintf(buf, n, ML("Need %d players"), k); return buf; }
+    if (sscanf(en, "Too many players (max %d)", &k) == 1) { snprintf(buf, n, ML("Too many players (max %d)"), k); return buf; }
+    return ML(en);
 }
 static void ld_menu_set_lang(const char* code)
 {
@@ -570,6 +778,42 @@ static void ld_menu_row_info(int id, char* val, size_t nval, int* grey, const ch
     case MR_ANISO: d = "Keeps textures sharp at steep angles; costs little."; break;
     case MR_SHADOW: if (!cellPad_no_shadows_ok()) { *grey = 1; *tag = ""; w = 1; d = "Not available: this game version has no shadow switch."; break; }
         d = "Real-time shadows. Off: the scene looks brighter and flatter."; break;
+    case MR_PREADY: case MR_PSTART: {   /* private match: what the server said last (mpnet.c) */
+        static mpnet_party p;           /* d may point into it after this block (the frame's thread only) */
+        *tag = "";
+        if (!mpnet_party_on() || !mpnet_party_get(&p)) {
+            *grey = 1; d = "Only during a private match search (party code).";
+            snprintf(val, nval, "%s", id == MR_PREADY ? ML("Off") : "-");
+            break;
+        }
+        if (id == MR_PREADY) {
+            snprintf(val, nval, "%s", ML(p.me_ready ? "On" : "Off"));
+            d = "Private match: everyone presses Ready, then the leader presses Start.";
+        } else if (p.automatic) {      /* an older game version in the party: no Start */
+            *grey = 1; snprintf(val, nval, "%s", "-"); d = p.reason;
+        } else if (!p.me_leader) {
+            *grey = 1; snprintf(val, nval, "%s", ML("Leader only")); d = "Waiting for the leader to start the match";
+        } else if (!p.can_start) {
+            w = 1; snprintf(val, nval, "%s", ML("Not yet")); d = p.reason[0] ? p.reason : "Waiting for everyone to be ready";
+            if (p.reason[0]) { static char rb[96]; d = ld_party_tr(p.reason, rb, sizeof rb); }
+        } else { snprintf(val, nval, "%s", ML("Cross / Enter")); d = "Everyone is ready"; }
+        if (p.msg[0]) { static char mb[96]; d = ld_party_tr(p.msg, mb, sizeof mb); w = p.msg_bad; }
+        break; }
+    case MR_CHAT: case MR_VMODE: case MR_VVOL:   /* chat (2026-12-02): online only */
+        if (!mpnet_on()) { *grey = 1; *tag = ""; d = "Only online (community server)."; break; }
+        if (id == MR_CHAT) {
+            if (r->cur == 0) { d = "Text chat is off: no messages are shown or sent."; break; }
+            if (!mpnet_chat_on()) { w = 1; d = "This server has no text chat."; break; }
+            snprintf(why, nwhy, ML("Messages from your party or match show bottom left. %s opens the chat line (keyboard); Enter sends, Esc closes."),
+                     ld_chat_key_name());
+            *warn = 0; return;
+        }
+        if (id == MR_VVOL) { d = "How loud the other players' voices are."; break; }
+        if (r->cur == 0) { d = "Voice chat is off."; break; }
+        if (voice_status() & 4) { w = 1; d = "No microphone found."; break; }
+        if (r->cur == 2) { d = "Open mic: what your microphone hears is sent while you are in a party or match."; break; }
+        snprintf(why, nwhy, ML("Push-to-talk: hold %s (keyboard) or SELECT + L2 (controller)."), ld_ptt_key_name());
+        *warn = 0; return;
     default: break;
     }
     snprintf(why, nwhy, "%s", ML(d));
@@ -596,6 +840,9 @@ static void ld_menu_apply(int id)
                    s_reuse.valid = 0;       /* the level is part of the sampler key: the next draws ask for new states */
                    break;
     case MR_SHADOW: cellPad_set_no_shadows(atoi(v) != 0); break;                     /* the pad poll writes the game's word */
+    case MR_CHAT:  mpnet_chat_enable(atoi(v) != 0); break;                            /* chat (2026-12-02) */
+    case MR_VMODE: voice_cfg_mode(atoi(v)); if (atoi(v) != 1) voice_ptt(0); break;
+    case MR_VVOL:  voice_cfg_volume(atoi(v)); break;
     default: break;                                                                   /* at the next start */
     }
 }
@@ -603,6 +850,13 @@ static void ld_menu_save(void);
 /* dir: -1 / +1 = the entry before / after; to >= 0: that entry. 1 when the row changed. */
 static int ld_menu_change(int id, int dir, int to)
 {
+    if (id == MR_PREADY || id == MR_PSTART) {   /* private match: a press for the server, never a saved setting */
+        if (!mpnet_party_on()) return 0;
+        fprintf(stderr, "[menu] private match: %s pressed in the panel\n", id == MR_PREADY ? "Ready" : "Start");
+        mpnet_party_press(id == MR_PREADY ? 1 : 2);
+        s_menu.dirty = 1;
+        return 1;
+    }
     ld_menu_row* r = &s_menu.row[id];
     char val[96], why[320]; int grey, warn = 0; const char* tag;
     ld_menu_row_info(id, val, sizeof val, &grey, &tag, why, sizeof why, &warn);
@@ -673,13 +927,18 @@ static void ld_menu_save(void)
  * The picture is made on a worker thread from a snapshot of what it shows (ld_menu_view): opening the panel or changing a
  * value never stalls a frame; a frame only copies a finished picture into a texture. */
 enum { MKIND_PICK, MKIND_SLIDER, MKIND_TOGGLE };
-#define LD_MENU_NCAT 4
+#define LD_MENU_NCAT 6
 static const struct { const char* name; unsigned short icon; int rows[3]; int n; } k_menu_cat[LD_MENU_NCAT] = {
     { "Display",    0xE7F4, { MR_RS, MR_VSYNC, MR_SHADOW }, 3 },          /* Segoe MDL2 Assets: TVMonitor */
     { "Upscaling",  0xE740, { MR_FSR, MR_SMAA, 0 }, 2 },          /* FullScreen */
     { "Frame rate", 0xEC4A, { MR_CAP, MR_PERF, 0 }, 2 },          /* SpeedHigh */
     { "Image",      0xE790, { MR_SHARP, MR_VIB, MR_ANISO }, 3 },  /* Color */
+    { "Chat",       0xE8BD, { MR_CHAT, 0, 0 }, 1 },   /* 0.2.1 release: voice rows hidden */  /* Message; only shown online (ld_menu_ncat) */
+    { "Multiplayer", 0xE716, { MR_PREADY, MR_PSTART, 0 }, 2 },    /* People; only shown in a private match (ld_menu_ncat) */
 };
+/* the categories shown: Chat (2026-12-02) only online, the last one (Multiplayer) only online with a party code on a
+ * server with Ready / Start */
+static int ld_menu_ncat(void) { return mpnet_party_on() ? LD_MENU_NCAT : mpnet_on() ? LD_MENU_NCAT - 1 : LD_MENU_NCAT - 2; }
 static int ld_menu_cat_of(int id)
 {
     for (int c = 0; c < LD_MENU_NCAT; c++)
@@ -688,7 +947,8 @@ static int ld_menu_cat_of(int id)
 }
 static int ld_menu_kind(int id)
 {
-    return id == MR_SMAA || id == MR_VSYNC || id == MR_PERF || id == MR_SHADOW ? MKIND_TOGGLE : id == MR_SHARP || id == MR_VIB ? MKIND_SLIDER : MKIND_PICK;
+    return id == MR_SMAA || id == MR_VSYNC || id == MR_PERF || id == MR_SHADOW || id == MR_PREADY || id == MR_CHAT ? MKIND_TOGGLE
+         : id == MR_SHARP || id == MR_VIB || id == MR_VVOL ? MKIND_SLIDER : MKIND_PICK;
 }
 
 typedef struct {
@@ -700,7 +960,7 @@ typedef struct {
     unsigned seq; u32 bw, bh;
     char title[48], pill[48]; int paused;
     char save[128]; int save_bad;
-    char cat[LD_MENU_NCAT][48]; int cat_sel;
+    char cat[LD_MENU_NCAT][48]; int cat_sel, ncat;
     ld_menu_vrow row[3]; int nrow, row_sel;
     char desc[320]; int desc_warn;
     char card_title[48], card_k[3][64], card_v[3][64]; int ncard;   /* "Active now": what runs at this moment */
@@ -725,7 +985,9 @@ static void ld_menu_view_make(ld_menu_view* v, u32 bw, u32 bh)
     snprintf(v->save, sizeof v->save, "%s", ML(!s_menu.wfile[0] ? "NOT saved: start the game from the launcher"
                                                : s_menu.save_state < 0 ? "The settings file could not be written" : "Saved at once"));
     for (int c = 0; c < LD_MENU_NCAT; c++) snprintf(v->cat[c], sizeof v->cat[c], "%s", ML(k_menu_cat[c].name));
-    v->cat_sel = s_menu.cat;
+    v->cat_sel = s_menu.cat; v->ncat = ld_menu_ncat();
+    mpnet_party pty; memset(&pty, 0, sizeof pty);
+    const int pty_on = mpnet_party_on() && mpnet_party_get(&pty);   /* private match */
     const int live = ld_menu_fsr_live();
     for (int i = 0; i < k_menu_cat[s_menu.cat].n; i++) {
         const int id = k_menu_cat[s_menu.cat].rows[i];
@@ -739,11 +1001,13 @@ static void ld_menu_view_make(ld_menu_view* v, u32 bw, u32 bh)
         o->kind = ld_menu_kind(id);
         if (o->kind == MKIND_TOGGLE)
             o->on = id == MR_VSYNC && live == 2 ? 1 : id == MR_SMAA && live == 1 ? 0 : id == MR_SHADOW ? r->cur == 0   /* on = shadows drawn (no_shadows "0") */
+                  : id == MR_PREADY ? pty_on && pty.me_ready
                   : r->cur >= 0 && atoi(r->ch[r->cur].val) != 0;
         if (o->kind == MKIND_SLIDER) {
             const int x = r->cur >= 0 ? atoi(r->ch[r->cur].val) : atoi(r->custom);
-            o->frac = x <= 0 ? 0.0f : x >= 100 ? 1.0f : (float)x / 100.0f;
-            for (int t = 0; t < r->n && t < 8; t++) o->tick[o->nticks++] = (float)atoi(r->ch[t].val) / 100.0f;
+            const float top = id == MR_VVOL ? 200.0f : 100.0f;   /* voice volume: 0..200 % */
+            o->frac = x <= 0 ? 0.0f : (float)x >= top ? 1.0f : (float)x / top;
+            for (int t = 0; t < r->n && t < 8; t++) o->tick[o->nticks++] = (float)atoi(r->ch[t].val) / top;
         }
         if (id == s_menu.sel) { v->row_sel = i; snprintf(v->desc, sizeof v->desc, "%s", why); v->desc_warn = warn; }
     }
@@ -764,6 +1028,11 @@ static void ld_menu_view_make(ld_menu_view* v, u32 bw, u32 bh)
                 if (pace > 0) LD_CARD(ML("Frame rate limit"), "%.4g FPS", pace); else LD_CARD(ML("Frame rate limit"), "%s", ML("No limit")); }
               LD_CARD("VSync", "%s", ML(g_ld_vsync ? "On" : "Off"));
               LD_CARD(ML("Frame generation"), "%s", fg); break;
+      case 5: if (!pty_on) break;   /* private match: who leads, how many are ready (5 since the Chat category) */
+              { int nr = 0; for (int i = 0; i < pty.n; i++) nr += pty.ready[i];
+                LD_CARD(ML("Leader"), "%s", pty.leader[0] ? pty.leader : "-");
+                LD_CARD(ML("Ready"), "%d / %d", nr, pty.n); }
+              break;
       default: break;
       }
 #undef LD_CARD
@@ -1062,8 +1331,10 @@ static int ld_menu_paint(const ld_menu_view* v, ID3D12Resource** up_out, u32* w_
 
     /* left: the categories */
     mc_rrect(m, X + U(12), Y + U(78), X + U(236), Y + PH - U(60), U(10), 0x080606u, 0.55f);
-    for (int c = 0; c < LD_MENU_NCAT; c++) {
-        const float x0 = X + U(20), x1 = X + U(228), y0 = Y + U(90) + (float)c * U(52), y1 = y0 + U(44), ym = (y0 + y1) * 0.5f;
+    /* 5 rows end at 342 of the column's 384 (at 720 lines); 6 (Chat + Multiplayer, 2026-12-02) a little closer: 348 */
+    const float cstep = v->ncat > 5 ? 44.0f : 52.0f, chgt = v->ncat > 5 ? 38.0f : 44.0f;
+    for (int c = 0; c < v->ncat; c++) {
+        const float x0 = X + U(20), x1 = X + U(228), y0 = Y + U(90) + (float)c * U(cstep), y1 = y0 + U(chgt), ym = (y0 + y1) * 0.5f;
         const int sel = c == v->cat_sel;
         if (sel) {
             mc_rrect_ex(m, x0, y0, x1, y1, U(8), c_red, 0.98f, 0.78f, 0.0f, -1e9f, 1e9f);
@@ -1592,7 +1863,8 @@ static void ld_menu_step(int d)   /* the option above / below in the category sh
 }
 static void ld_menu_cat_step(int d)   /* the category before / after (L1 / R1); its first option */
 {
-    s_menu.cat = (s_menu.cat + d + LD_MENU_NCAT) % LD_MENU_NCAT;
+    const int nc = ld_menu_ncat();
+    s_menu.cat = (s_menu.cat + d + nc) % nc;
     s_menu.sel = k_menu_cat[s_menu.cat].rows[0]; s_menu.dirty = 1;
 }
 static void ld_menu_select(int id) { s_menu.sel = id; s_menu.cat = ld_menu_cat_of(id); s_menu.dirty = 1; }
@@ -1616,7 +1888,7 @@ static void ld_menu_script(void)
         else if (!strcmp(a, "l1")) ld_menu_cat_step(-1);
         else if (!strcmp(a, "dump")) { s_menu_dump_req = 1; s_menu.dirty = 1; }
         else if (!strcmp(a, "r1")) ld_menu_cat_step(1);
-        else if (!strncmp(a, "cat:", 4)) { s_menu.cat = abs(atoi(a + 4)) % LD_MENU_NCAT; s_menu.sel = k_menu_cat[s_menu.cat].rows[0]; s_menu.dirty = 1; }
+        else if (!strncmp(a, "cat:", 4)) { s_menu.cat = abs(atoi(a + 4)) % ld_menu_ncat(); s_menu.sel = k_menu_cat[s_menu.cat].rows[0]; s_menu.dirty = 1; }
         else if (!strncmp(a, "lang:", 5)) ld_menu_set_lang(a + 5);
 #if defined(NP_TROPHY_TEST) && NP_TROPHY_TEST
         else if (!strncmp(a, "trophy:", 7)) np_trophy_event_push(atoi(a + 7), 0);   /* test builds: a popup only */
@@ -1707,6 +1979,16 @@ static void ld_menu_init(void)
       snprintf(v, sizeof v, "%d", a);
       ld_menu_row_set(MR_ANISO, "Anisotropic filtering", "aniso", k_menu_aniso, 5, 1, v, "%sx"); }
     ld_menu_row_set(MR_SHADOW, "Dynamic shadows", "no_shadows", k_menu_shadow, 2, 1, cellPad_no_shadows() ? "1" : "0", "%s");
+    /* private match: presses, never written to the settings file (changed stays 0) */
+    ld_menu_row_set(MR_PREADY, "Ready", "party_ready", k_menu_onoff, 2, 1, "0", "%s");
+    ld_menu_row_set(MR_PSTART, "Start match (leader)", "party_start", k_menu_pstart, 1, 1, "go", "%s");
+    /* chat (2026-12-02): saved like the other settings (launcher keys chat / voice_mode / voice_volume) */
+    ld_menu_row_set(MR_CHAT, "Text chat", "chat", k_menu_onoff, 2, 1, mpnet_chat_enabled() ? "1" : "0", "%s");
+    { const char* e = getenv("PS3_VOICE_MODE");
+      ld_menu_row_set(MR_VMODE, "Voice chat", "voice_mode", k_menu_vmode, 3, 1, ((void)e, "0"), "%s");   /* 0.2.1 release: voice off */
+      e = getenv("PS3_VOICE_VOLUME");
+      snprintf(v, sizeof v, "%d", e && e[0] ? atoi(e) : 100);
+      ld_menu_row_set(MR_VVOL, "Voice volume", "voice_volume", k_menu_vvol, 5, 1, v, "%s%%"); }
     { const DWORD n = GetEnvironmentVariableW(L"PS3_INGAME_SETTINGS", s_menu.wfile, MAX_PATH - 8);
       if (n == 0 || n >= MAX_PATH - 8) s_menu.wfile[0] = 0;
       /* the C runtime's copy (set after the start by the game's own code), and the name as plain text in the exe:
@@ -1809,13 +2091,813 @@ static int ld_menu_present_panel(u32 bbi, u32 dw, u32 dh, int draw)
     if (draw == 1) ld_menu_draw(bbi, dw, dh);
     return 1;
 }
-/* host/trophies: the panel (above) and the trophy popup. Same contract as before: draw 0 = the frame's work, 1 = that
- * and the drawing, 2 = the drawing only; returns 1 when something is to be drawn. */
+/* ---- private match (2026-12-02): the party panel ------------------------------------------------------------------
+ * While this player searches in a private match (party code) on a server with Ready / Start (mpnet.c), a small card in
+ * the top-left corner shows the party: "Party (leader: X)", each member with a tick (ready) or a cross, and the keys:
+ * F6 / SELECT+L1 Ready, F7 / SELECT+R1 Start (leader). F6 / F7 move on to the next free F-key when the in-game menu's
+ * key or the player's key map (PS3_KEYMAP) uses them; F11 (window mode) and F12 (capture) are never taken. SELECT+L1 /
+ * R1 come from the pad's SELECT gate (cellPad_menu.h): the game sees neither button of such a chord. The answer to a
+ * press shows on the card for 3 s. Hidden while the settings panel is open (its Multiplayer category has the same two
+ * rows). The picture is made on a worker thread (as the trophy popup's) when what it shows changes; the texture goes
+ * through the copy pass's scratch descriptor slot, written just before its table is made. LD_PARTY_PANEL=0: no card,
+ * no keys. */
+typedef struct {
+    u32 bw, bh; unsigned seq;
+    char title[96];
+    int n; char name[8][17]; int ready[8], lead[8];
+    char line[2][128]; int line_warn[2], nline;
+    char msg[96]; int msg_bad;
+} ld_party_view;
+static struct {
+    int st;                                   /* 0 not looked at, 1 on, -1 off */
+    ID3D12PipelineState *pso, *pso_plain;
+    int vk_ready, vk_start; char k_ready[8], k_start[8];
+    int was_ready, was_start, shown;
+    unsigned seen_seq, req_seq, menu_seq;
+    u32 req_bw, req_bh;
+    ID3D12Resource *tex, *up; u32 w, h, tex_bw, tex_bh; unsigned tex_seq;
+    HANDLE th, ev; CRITICAL_SECTION cs;
+    ld_party_view want; int want_set;
+    ID3D12Resource* done; u32 dw, dh, dpitch, dbw, dbh; unsigned dseq;
+} s_party;
+
+static int ld_party_paint(const ld_party_view* v, ID3D12Resource** up_out, u32* w_out, u32* h_out, u32* pitch_out)
+{
+    const double M0 = 12.0, CW0 = 330.0, RH = 22.0;
+    const double CH0 = 14.0 + 22.0 + 8.0 + RH * (double)(v->n ? v->n : 1) + 8.0 + 19.0 * (double)v->nline + (v->msg[0] ? 21.0 : 0.0) + 8.0;
+    double k = (double)v->bh / 720.0;
+    if ((CW0 + 2.0 * M0) * k > (double)v->bw * 0.45) k = (double)v->bw * 0.45 / (CW0 + 2.0 * M0);
+    if (k < 0.5) k = 0.5;
+#define U(x) ((float)((x) * k))
+    HDC dc = CreateCompatibleDC(NULL);
+    if (!dc) return 0;
+    HFONT f_head = mc_font(15.0 * k, FW_SEMIBOLD, L"Segoe UI"), f_row = mc_font(14.5 * k, FW_NORMAL, L"Segoe UI"),
+          f_hint = mc_font(12.5 * k, FW_NORMAL, L"Segoe UI");
+    const int W = (int)ceil((CW0 + 2.0 * M0) * k), H = (int)ceil((CH0 + 2.0 * M0) * k);
+    BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    u8* alpha = (u8*)calloc((size_t)W * (size_t)H, 1);
+    if (!bmp || !bits || !alpha) { if (bmp) DeleteObject(bmp); free(alpha); DeleteObject(f_head); DeleteObject(f_row); DeleteObject(f_hint); DeleteDC(dc); return 0; }
+    HGDIOBJ old_bmp = SelectObject(dc, bmp);
+    memset(bits, 0, (size_t)W * (size_t)H * 4u);
+    SetBkMode(dc, TRANSPARENT);
+    ld_mc mm = { (u8*)bits, alpha, W, H }; ld_mc* m = &mm;
+    const float X = U(M0), Y = U(M0), CW = U(CW0), CH = U(CH0), R = U(10);
+    mc_shadow(m, X, Y, X + CW, Y + CH, R, U(M0), 0.50f);
+    mc_rrect(m, X, Y, X + CW, Y + CH, R, 0x110D0Cu, 0.90f);
+    mc_rrect_ex(m, X, Y, X + CW, Y + CH, R, 0x4A1014u, 0.50f, 0.0f, 0.0f, -1e9f, Y + U(40));   /* a warm wash behind the title */
+    mc_ring(m, X, Y, X + CW, Y + CH, R, 0x7A5C38u, 0.60f, U(1.2));
+    float y = Y + U(14 + 11);
+    mc_text(dc, f_head, X + U(14), y, 0xE2B86Au, v->title, 0, CW - U(28), 1);
+    y += U(11 + 8);
+    mc_rrect(m, X + U(12), y - U(4), X + CW - U(12), y - U(3), 0.0f, 0x3A2E2Au, 1.0f);
+    if (!v->n) { mc_text(dc, f_row, X + U(16), y + U(RH * 0.5), 0x9C8F84u, "-", 0, 0.0f, 1); y += U(RH); }
+    for (int i = 0; i < v->n; i++, y += U(RH)) {
+        const float ym = y + U(RH * 0.5);
+        const float cx = X + U(24), r = U(7.5);
+        if (v->ready[i]) {   /* a tick on green */
+            mc_disc(m, cx, ym, r, 0x3E9E4Eu, 1.0f);
+            mc_line(m, cx - U(3.6), ym + U(0.2), cx - U(1.0), ym + U(2.8), U(1.1), 0xFFFFFFu, 1.0f);
+            mc_line(m, cx - U(1.0), ym + U(2.8), cx + U(3.8), ym - U(2.6), U(1.1), 0xFFFFFFu, 1.0f);
+        } else {             /* a cross on grey-red */
+            mc_disc(m, cx, ym, r, 0x5A2A28u, 1.0f);
+            mc_line(m, cx - U(2.8), ym - U(2.8), cx + U(2.8), ym + U(2.8), U(1.1), 0xE8C8C4u, 1.0f);
+            mc_line(m, cx - U(2.8), ym + U(2.8), cx + U(2.8), ym - U(2.8), U(1.1), 0xE8C8C4u, 1.0f);
+        }
+        GdiFlush();
+        const float nw = mc_text(dc, f_row, X + U(40), ym, 0xEDE6DDu, v->name[i], 0, CW - U(140), 1);
+        if (v->lead[i]) mc_text(dc, f_hint, X + U(48) + nw, ym, 0xC9A15Au, ML("Leader"), 0, U(90), 1);
+    }
+    y += U(8);
+    for (int i = 0; i < v->nline; i++, y += U(19))
+        mc_text(dc, f_hint, X + U(14), y + U(9.5), v->line_warn[i] ? 0xEFA85Au : 0xBFB6ACu, v->line[i], 0, CW - U(28), 1);
+    if (v->msg[0]) {
+        mc_rrect(m, X + U(12), y + U(3), X + U(15), y + U(17), U(1.5), v->msg_bad ? 0xEFA85Au : 0xE2B86Au, 1.0f);
+        GdiFlush();
+        mc_text(dc, f_hint, X + U(22), y + U(10), v->msg_bad ? 0xEFA85Au : 0xF2C879u, v->msg, 0, CW - U(36), 1);
+    }
+    GdiFlush();
+#undef U
+    int ok = 0;
+    const u32 pitch = ((u32)W * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {0};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = (u64)pitch * (u64)H; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* up = NULL; u8* map = NULL;
+    D3D12_RANGE none = {0, 0};
+    if (g.dev && SUCCEEDED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&up))) {
+        if (SUCCEEDED(up->lpVtbl->Map(up, 0, &none, (void**)&map))) {
+            for (int yy = 0; yy < H; yy++) {
+                u8* o = map + (size_t)yy * pitch;
+                const u8* p = (const u8*)bits + (size_t)yy * (size_t)W * 4u;
+                const u8* a = alpha + (size_t)yy * (size_t)W;
+                for (int x = 0; x < W; x++, o += 4, p += 4) {
+                    const u32 al = a[x];
+                    o[0] = (u8)((p[2] * al + 127u) / 255u); o[1] = (u8)((p[1] * al + 127u) / 255u);
+                    o[2] = (u8)((p[0] * al + 127u) / 255u); o[3] = (u8)al;
+                }
+            }
+            up->lpVtbl->Unmap(up, 0, NULL);
+            ok = 1;
+        } else { up->lpVtbl->Release(up); up = NULL; }
+    }
+    SelectObject(dc, old_bmp);
+    DeleteObject(f_head); DeleteObject(f_row); DeleteObject(f_hint);
+    DeleteObject(bmp); DeleteDC(dc); free(alpha);
+    *up_out = up; *w_out = (u32)W; *h_out = (u32)H; *pitch_out = pitch;
+    return ok;
+}
+
+static DWORD WINAPI ld_party_worker(LPVOID arg)
+{
+    (void)arg;
+    static ld_party_view v;
+    for (;;) {
+        WaitForSingleObject(s_party.ev, INFINITE);
+        int have = 0;
+        EnterCriticalSection(&s_party.cs);
+        if (s_party.want_set) { v = s_party.want; s_party.want_set = 0; have = 1; }
+        LeaveCriticalSection(&s_party.cs);
+        if (!have) continue;
+        ID3D12Resource* up = NULL; u32 w = 0, h = 0, pitch = 0;
+        const int ok = ld_party_paint(&v, &up, &w, &h, &pitch);
+        EnterCriticalSection(&s_party.cs);
+        if (s_party.done) s_party.done->lpVtbl->Release(s_party.done);   /* never taken: never handed to the GPU */
+        s_party.done = ok ? up : NULL;
+        if (!ok && up) up->lpVtbl->Release(up);
+        s_party.dw = w; s_party.dh = h; s_party.dpitch = pitch; s_party.dbw = v.bw; s_party.dbh = v.bh; s_party.dseq = v.seq;
+        LeaveCriticalSection(&s_party.cs);
+        if (!ok) fprintf(stderr, "[party] panel picture failed\n");
+    }
+    return 0;
+}
+
+/* F-key f is free for the party panel: not F11 / F12, not the settings panel's key, not in the player's key map */
+static int ld_party_key_free(int f, int taken)
+{
+    if (f == 11 || f == 12 || f == taken || (s_menu.vk && s_menu.vk == VK_F1 + f - 1)) return 0;
+    const char* km = getenv("PS3_KEYMAP");
+    char name[8]; snprintf(name, sizeof name, "F%d", f);
+    for (const char* p = km ? strstr(km, name) : NULL; p; p = strstr(p + 1, name)) {
+        const char before = p == km ? '=' : p[-1], after = p[strlen(name)];
+        if ((before == '=' || before == ',') && (after == 0 || after == ',' || after == ';')) return 0;
+    }
+    return 1;
+}
+
+static int ld_party_init(void)
+{
+    if (s_party.st) return s_party.st > 0;
+    s_party.st = -1;
+    const char* e = getenv("LD_PARTY_PANEL");
+    if (e && e[0] == '0') { fprintf(stderr, "[party] panel off (LD_PARTY_PANEL=0)\n"); return 0; }
+    static const char k_party_ps[] =
+        "Texture2D src : register(t0);\n"
+        "SamplerState point_clamp : register(s0);\n"
+        "cbuffer PP : register(b0) { float4 pp_uv; float4 pp_opt; };\n"
+        "struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
+        "float4 ps(V i) : SV_Target { return src.SampleLevel(point_clamp, i.uv, 0.0) * saturate(pp_opt.z); }\n";
+    ID3DBlob* ps = ld_pp_init() && s_pp.copy_vs ? ld_pp_compile(k_party_ps, sizeof k_party_ps - 1u, "party_panel", "ps", "ps_5_0") : NULL;
+    s_party.pso = ps ? ld_pp_pipeline_ex(s_pp.copy_vs, ps, DXGI_FORMAT_R8G8B8A8_UNORM, 1) : NULL;
+    s_party.pso_plain = ps ? ld_pp_pipeline_ex(s_pp.copy_vs, ps, DXGI_FORMAT_R8G8B8A8_UNORM, 0) : NULL;
+    if (ps) ps->lpVtbl->Release(ps);
+    if (!s_party.pso || !s_party.pso_plain) { fprintf(stderr, "[party] no pipeline: no panel\n"); return 0; }
+    InitializeCriticalSection(&s_party.cs);
+    s_party.ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    s_party.th = s_party.ev ? CreateThread(NULL, 0, ld_party_worker, NULL, 0, NULL) : NULL;
+    if (!s_party.th) { fprintf(stderr, "[party] no worker thread: no panel\n"); return 0; }
+    SetThreadPriority(s_party.th, THREAD_PRIORITY_BELOW_NORMAL);
+    /* the keys: F6 (Ready) and F7 (Start), else the next free ones */
+    static const int order[] = { 6, 7, 8, 9, 10, 5, 4, 3, 2 };
+    int fr = 0, fs = 0;
+    for (size_t i = 0; i < sizeof order / sizeof order[0] && !fr; i++) if (ld_party_key_free(order[i], 0)) fr = order[i];
+    for (size_t i = 0; i < sizeof order / sizeof order[0] && !fs; i++) if (ld_party_key_free(order[i], fr)) fs = order[i];
+    if (fr) { s_party.vk_ready = VK_F1 + fr - 1; snprintf(s_party.k_ready, sizeof s_party.k_ready, "F%d", fr); }
+    if (fs) { s_party.vk_start = VK_F1 + fs - 1; snprintf(s_party.k_start, sizeof s_party.k_start, "F%d", fs); }
+    s_party.was_ready = s_party.was_start = 1;   /* a key held at the start does not count */
+    s_party.st = 1;
+    fprintf(stderr, "[party] private-match panel ready: Ready = %s%s, Start = %s%s\n", fr ? s_party.k_ready : "no key",
+            g_pad_menu_enabled ? " / SELECT+L1" : "", fs ? s_party.k_start : "no key", g_pad_menu_enabled ? " / SELECT+R1" : "");
+    return 1;
+}
+
+static void ld_party_request(const mpnet_party* p, u32 bw, u32 bh)
+{
+    ld_party_view v; memset(&v, 0, sizeof v);
+    v.bw = bw; v.bh = bh; v.seq = ++s_party.req_seq;
+    s_party.req_bw = bw; s_party.req_bh = bh;
+    snprintf(v.title, sizeof v.title, ML("Party (leader: %s)"), p->leader[0] ? p->leader : "?");
+    v.n = p->n;
+    for (int i = 0; i < p->n && i < 8; i++) {
+        snprintf(v.name[i], sizeof v.name[i], "%s", p->name[i]);
+        v.ready[i] = p->ready[i]; v.lead[i] = !_stricmp(p->name[i], p->leader);
+    }
+    char kr[48], ks[48];   /* "F6 / SELECT+L1" */
+    snprintf(kr, sizeof kr, "%s%s%s", s_party.k_ready, s_party.k_ready[0] && g_pad_menu_enabled ? " / " : "", g_pad_menu_enabled ? "SELECT+L1" : "");
+    snprintf(ks, sizeof ks, "%s%s%s", s_party.k_start, s_party.k_start[0] && g_pad_menu_enabled ? " / " : "", g_pad_menu_enabled ? "SELECT+R1" : "");
+    if (kr[0]) snprintf(v.line[v.nline++], sizeof v.line[0], ML("%s: Ready"), kr);
+    char rb[96];
+    if (p->automatic) { v.line_warn[v.nline] = 1;
+                        snprintf(v.line[v.nline++], sizeof v.line[0], "%s", ld_party_tr(p->reason, rb, sizeof rb)); }
+    else if (!p->me_leader) snprintf(v.line[v.nline++], sizeof v.line[0], "%s", ML("Waiting for the leader to start the match"));
+    else if (!p->can_start) { v.line_warn[v.nline] = 1;
+                              snprintf(v.line[v.nline++], sizeof v.line[0], "%s", ld_party_tr(p->reason[0] ? p->reason : "Waiting for everyone to be ready", rb, sizeof rb)); }
+    else if (ks[0]) snprintf(v.line[v.nline++], sizeof v.line[0], ML("%s: Start match"), ks);
+    snprintf(v.msg, sizeof v.msg, "%s", ld_party_tr(p->msg, rb, sizeof rb)); v.msg_bad = p->msg_bad;
+    EnterCriticalSection(&s_party.cs);
+    s_party.want = v; s_party.want_set = 1;
+    LeaveCriticalSection(&s_party.cs);
+    SetEvent(s_party.ev);
+}
+
+/* Once per presented frame (draw 0 / 1): the state, the presses, a new picture when it changed. 1 = draw the card. */
+static int ld_party_tick(void)
+{
+    if (!mpnet_party_on()) { g_pad_party_combo = 0; return 0; }
+    mpnet_party p;
+    const int searching = mpnet_party_get(&p);
+    if (s_menu.open && p.seq != s_party.menu_seq) s_menu.dirty = 1;   /* the Multiplayer rows show it too */
+    s_party.menu_seq = p.seq;
+    if (s_party.st < 0 || (!s_party.st && (!searching || !ld_party_init()))) { g_pad_party_combo = 0; s_party.shown = 0; return 0; }
+    const int show = searching && !s_menu.open && !ld_menu_fading();
+    g_pad_party_combo = show;
+    if (show) {
+        const int f = ld_menu_focused();
+        const int kr = f && s_party.vk_ready && (GetAsyncKeyState(s_party.vk_ready) & 0x8000) != 0;
+        const int ks = f && s_party.vk_start && (GetAsyncKeyState(s_party.vk_start) & 0x8000) != 0;
+        if (kr && !s_party.was_ready) { fprintf(stderr, "[party] %s: Ready\n", s_party.k_ready); mpnet_party_press(1); }
+        if (ks && !s_party.was_start) { fprintf(stderr, "[party] %s: Start\n", s_party.k_start); mpnet_party_press(2); }
+        s_party.was_ready = kr; s_party.was_start = ks;
+        const long pr = InterlockedExchange(&g_pad_party_req, 0);
+        if (pr & 1) mpnet_party_press(1);
+        else if (pr & 2) mpnet_party_press(2);
+        if (pr) mpnet_party_get(&p);   /* the press's local answer, if any, at once */
+        if (p.seq != s_party.seen_seq || s_party.req_bw != g.bb_w || s_party.req_bh != g.bb_h) {
+            if (g.bb_w >= 320u && g.bb_h >= 180u) ld_party_request(&p, g.bb_w, g.bb_h);
+            s_party.seen_seq = p.seq;
+        }
+    } else {
+        InterlockedExchange(&g_pad_party_req, 0);
+        s_party.was_ready = s_party.was_start = 1;
+    }
+    if (show && !s_party.shown) fprintf(stderr, "[party] panel shown (searching in a private match)\n");
+    s_party.shown = show;
+    return show;
+}
+
+/* The card over the frame's rect (0, 0, dw, dh) of swap-chain buffer bbi (RENDER_TARGET), top-left. */
+static void ld_party_draw(u32 bbi, u32 dw, u32 dh)
+{
+    if (s_party.st <= 0 || !s_party.shown || dw < 320u || dh < 180u) return;
+    { ID3D12Resource* up; u32 w, h, pitch, bw, bh; unsigned seq;
+      EnterCriticalSection(&s_party.cs);
+      up = s_party.done; s_party.done = NULL; w = s_party.dw; h = s_party.dh; pitch = s_party.dpitch;
+      bw = s_party.dbw; bh = s_party.dbh; seq = s_party.dseq;
+      LeaveCriticalSection(&s_party.cs);
+      if (up) {
+          D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+          D3D12_RESOURCE_DESC rd = {0};
+          rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1;
+          rd.MipLevels = 1; rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
+          ID3D12Resource* tex = NULL;
+          if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                  D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&tex))) up->lpVtbl->Release(up);
+          else {
+              if (s_party.up) retire_texture(s_party.up);     /* may still feed a frame the GPU has not run */
+              if (s_party.tex) retire_texture(s_party.tex);
+              s_party.up = up; s_party.tex = tex;
+              D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+              src.pResource = up; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+              src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+              src.PlacedFootprint.Footprint.Width = w; src.PlacedFootprint.Footprint.Height = h;
+              src.PlacedFootprint.Footprint.Depth = 1; src.PlacedFootprint.Footprint.RowPitch = pitch;
+              dst.pResource = tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = 0;
+              LD_CL(CopyTextureRegion, &dst, 0, 0, 0, &src, NULL);
+              ld_pp_barrier(tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+              s_party.w = w; s_party.h = h; s_party.tex_bw = bw; s_party.tex_bh = bh; s_party.tex_seq = seq;
+          }
+      } }
+    if (!s_party.tex || s_party.tex_bw != g.bb_w || s_party.tex_bh != g.bb_h) return;   /* this size's picture is not made yet */
+    if (s_party.w > dw || s_party.h > dh) return;
+    const float c[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+    D3D12_GPU_VIRTUAL_ADDRESS va;
+    if (!ld_pp_room(c, 2, 1, 0, &va)) return;
+    srv_write(SRV_PP_BASE + LD_PP_N, s_party.tex);   /* the copy pass's scratch slot (ld_pp_copy): the table copies it now */
+    const D3D12_GPU_DESCRIPTOR_HANDLE table = ld_pp_table(SRV_PP_BASE + LD_PP_N, SRV_WHITE, SRV_WHITE);
+    if (!table.ptr) return;
+    const u32 x = (u32)(10.0f * (float)g.bb_h / 720.0f + 0.5f), y = x;   /* top-left; the card has its own shadow room */
+    if (x + s_party.w > dw || y + s_party.h > dh) return;
+    if (ld_fgui_begin())   /* frame generation: into the overlay's layer (copied, like the trophy popup) */
+        ld_pp_draw(s_party.pso_plain, table, va, rtv_handle(LD_RTV_PP + LD_PP_UI), x, y, s_party.w, s_party.h);
+    else
+        ld_pp_draw(s_party.pso, table, va, rtv_handle(bbi), x, y, s_party.w, s_party.h);
+}
+
+/* ---- text chat + voice chat (2026-12-02, user request): the chat box ----------------------------------------------
+ * Online (mpnet.c), in a private party while searching and in the match. Bottom-left, its bottom at 78 % of the
+ * screen's height (clear of the HUD's bars at the top and the prompts at the bottom): the last 6 messages, each shown
+ * for 10 s (the box fades out over the last second). Keyboard: the chat key (T, else the first of Y U O P N M B that
+ * the player's key map does not use; PS3_CHAT_KEY=<key> picks one) opens a line: what is typed goes to the line (the
+ * window's WM_CHAR, rsx_host_window.h) and the game's keyboard pad is released (cellPad.c g_pad_kb_block) until the
+ * keys are let go after Enter (send) or Esc (close). Controllers only read. Voice (libs/audio/cellVoice.c, contract
+ * voice_*): push-to-talk is a held key (PS3_VOICE_KEY, else V, else the first free of B N M CapsLock) or SELECT + L2
+ * (cellPad_menu.h); a small icon shows when this player sends, when someone else talks, and "no microphone".
+ * Same picture path as the party panel: a worker thread paints, a frame copies the picture into a texture. */
+#define LD_CHAT_LINES 6
+#define LD_CHAT_SHOW_MS 10000ull
+typedef struct {
+    u32 bw, bh; unsigned seq;
+    int n; char name[LD_CHAT_LINES][17]; char text[LD_CHAT_LINES][4 * MPNET_CHAT_MAX + 4];
+    int typing; char input[4 * MPNET_CHAT_MAX + 8]; char head[96]; char hint[64];
+    int nv; int vkind[2]; char vlabel[2][48];   /* voice icons: 0 me sending, 1 someone else, 2 no microphone */
+} ld_chat_view;
+static struct {
+    int st;                                   /* 0 not looked at, 1 on, -1 off */
+    ID3D12PipelineState *pso, *pso_plain;
+    int keys_done, vk_open, vk_ptt; char k_open[16], k_ptt[16];
+    int open_was, typing, kb_wait, esc_guard, ptt_sent, shown;
+    wchar_t in[MPNET_CHAT_MAX + 1]; int in_n;
+    unsigned long long open_ms, close_ms;
+    unsigned req_seq, last_key;               /* last_key: what the picture shows (a hash of the view) */
+    u32 req_bw, req_bh;
+    float alpha;
+    ID3D12Resource *tex, *up; u32 w, h, tex_bw, tex_bh;
+    HANDLE th, ev; CRITICAL_SECTION cs;
+    ld_chat_view want; int want_set;
+    ID3D12Resource* done; u32 dw, dh, dpitch, dbw, dbh;
+} s_chat;
+
+/* A key name as the launcher writes it (config.py TK_KEYS): a letter, a digit, F1..F12 or one of these. */
+static int ld_chat_vk(const char* s)
+{
+    static const struct { const char* name; int vk; } names[] = {
+        { "Space", VK_SPACE }, { "Tab", VK_TAB }, { "CapsLock", VK_CAPITAL }, { "LShift", VK_LSHIFT },
+        { "RShift", VK_RSHIFT }, { "LCtrl", VK_LCONTROL }, { "RCtrl", VK_RCONTROL }, { "LAlt", VK_LMENU },
+        { "RAlt", VK_RMENU }, { "Comma", VK_OEM_COMMA }, { "Period", VK_OEM_PERIOD }, { "Slash", VK_OEM_2 },
+        { "Semicolon", VK_OEM_1 }, { "Quote", VK_OEM_7 }, { "LBracket", VK_OEM_4 }, { "RBracket", VK_OEM_6 },
+        { "Minus", VK_OEM_MINUS }, { "Equals", VK_OEM_PLUS }, { "Grave", VK_OEM_3 }, { "Backslash", VK_OEM_5 },
+        { "Insert", VK_INSERT }, { "Delete", VK_DELETE }, { "Home", VK_HOME }, { "End", VK_END },
+        { "PageUp", VK_PRIOR }, { "PageDown", VK_NEXT }, { "Mouse3", VK_MBUTTON }, { "Mouse4", VK_XBUTTON1 },
+        { "Mouse5", VK_XBUTTON2 },
+    };
+    if (!s || !s[0]) return 0;
+    if (!s[1] && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= '0' && s[0] <= '9'))) return s[0];
+    if (!s[1] && s[0] >= 'a' && s[0] <= 'z') return s[0] - 'a' + 'A';
+    if ((s[0] == 'F' || s[0] == 'f') && atoi(s + 1) >= 1 && atoi(s + 1) <= 12 && strlen(s) <= 3) return VK_F1 + atoi(s + 1) - 1;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) if (!_stricmp(s, names[i].name)) return names[i].vk;
+    return 0;
+}
+/* the player's key map (PS3_KEYMAP) uses this key name */
+static int ld_chat_key_used(const char* name)
+{
+    const char* km = getenv("PS3_KEYMAP");
+    for (const char* p = km ? strstr(km, name) : NULL; p; p = strstr(p + 1, name)) {
+        const char before = p == km ? '=' : p[-1], after = p[strlen(name)];
+        if ((before == '=' || before == ',') && (after == 0 || after == ',' || after == ';')) return 1;
+    }
+    return 0;
+}
+static void ld_chat_keys(void)
+{
+    if (s_chat.keys_done) return;
+    s_chat.keys_done = 1;
+    static const char* const open_order[] = { "T", "Y", "U", "O", "P", "N", "M", "B" };
+    static const char* const ptt_order[] = { "V", "B", "N", "M", "CapsLock" };
+    const char* e = getenv("PS3_CHAT_KEY");
+    if (e && ld_chat_vk(e)) { s_chat.vk_open = ld_chat_vk(e); snprintf(s_chat.k_open, sizeof s_chat.k_open, "%s", e); }
+    for (size_t i = 0; i < sizeof open_order / sizeof open_order[0] && !s_chat.vk_open; i++)
+        if (!ld_chat_key_used(open_order[i])) { s_chat.vk_open = ld_chat_vk(open_order[i]); snprintf(s_chat.k_open, sizeof s_chat.k_open, "%s", open_order[i]); }
+    e = getenv("PS3_VOICE_KEY");
+    if (e && ld_chat_vk(e) && ld_chat_vk(e) != s_chat.vk_open) {
+        s_chat.vk_ptt = ld_chat_vk(e); snprintf(s_chat.k_ptt, sizeof s_chat.k_ptt, "%s", e);
+        if (ld_chat_key_used(e)) fprintf(stderr, "[chat] push-to-talk key %s is also in the key map: the game sees it too\n", e);
+    }
+    for (size_t i = 0; i < sizeof ptt_order / sizeof ptt_order[0] && !s_chat.vk_ptt; i++)
+        if (!ld_chat_key_used(ptt_order[i]) && ld_chat_vk(ptt_order[i]) != s_chat.vk_open) {
+            s_chat.vk_ptt = ld_chat_vk(ptt_order[i]); snprintf(s_chat.k_ptt, sizeof s_chat.k_ptt, "%s", ptt_order[i]); }
+    fprintf(stderr, "[chat] keys: chat line %s, push-to-talk %s (controller: SELECT+L2)\n",
+            s_chat.vk_open ? s_chat.k_open : "none (all taken)", s_chat.vk_ptt ? s_chat.k_ptt : "none (all taken)");
+}
+static const char* ld_chat_key_name(void) { ld_chat_keys(); return s_chat.vk_open ? s_chat.k_open : "-"; }
+static const char* ld_ptt_key_name(void) { ld_chat_keys(); return s_chat.vk_ptt ? s_chat.k_ptt : "-"; }
+
+/* the voice mode now: the panel's row once it exists, else PS3_VOICE_MODE (default push-to-talk) */
+static int ld_voice_mode(void)
+{
+    if (s_menu.state > 0 && s_menu.row[MR_VMODE].cur >= 0) return atoi(s_menu.row[MR_VMODE].ch[s_menu.row[MR_VMODE].cur].val);
+    const char* e = getenv("PS3_VOICE_MODE");
+    (void)e; return 0;   /* 0.2.1 release: voice off */
+}
+
+/* wide text s (n letters) cut into lines no wider than maxw (at spaces when it can); returns the lines' starts and
+ * lengths (at most 3; the rest is left out) */
+static int ld_chat_wrap(HDC dc, HFONT f, const wchar_t* s, int n, int maxw, int* at, int* len)
+{
+    HGDIOBJ o = SelectObject(dc, f);
+    int k = 0, p = 0;
+    while (p < n && k < 3) {
+        int fit = 0; SIZE sz;
+        if (!GetTextExtentExPointW(dc, s + p, n - p, maxw, &fit, NULL, &sz) || fit <= 0) fit = 1;
+        int e = p + fit;
+        if (e < n) {   /* back to the last space, if there is one in this line */
+            int b = e; while (b > p && s[b] != L' ') b--;
+            if (b > p) e = b;
+        }
+        at[k] = p; len[k] = e - p; k++;
+        p = e; while (p < n && s[p] == L' ') p++;
+    }
+    SelectObject(dc, o);
+    return k;
+}
+static void ld_chat_utf8(const wchar_t* w, int n, char* out, int cap)
+{
+    const int m = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, w, n, out, cap - 1, NULL, NULL) : 0;
+    out[m > 0 ? m : 0] = 0;
+}
+static void mc_mic(ld_mc* m, float cx, float cy, float u, unsigned col, int slash)   /* a microphone, about 18 u high */
+{
+    mc_rrect(m, cx - 3.6f * u, cy - 8.0f * u, cx + 3.6f * u, cy + 2.5f * u, 3.6f * u, col, 1.0f);
+    mc_line(m, cx - 6.2f * u, cy - 1.5f * u, cx - 5.2f * u, cy + 3.2f * u, 0.9f * u, col, 1.0f);
+    mc_line(m, cx - 5.2f * u, cy + 3.2f * u, cx, cy + 5.6f * u, 0.9f * u, col, 1.0f);
+    mc_line(m, cx, cy + 5.6f * u, cx + 5.2f * u, cy + 3.2f * u, 0.9f * u, col, 1.0f);
+    mc_line(m, cx + 5.2f * u, cy + 3.2f * u, cx + 6.2f * u, cy - 1.5f * u, 0.9f * u, col, 1.0f);
+    mc_line(m, cx, cy + 5.6f * u, cx, cy + 8.5f * u, 0.9f * u, col, 1.0f);
+    mc_line(m, cx - 3.5f * u, cy + 8.5f * u, cx + 3.5f * u, cy + 8.5f * u, 0.9f * u, col, 1.0f);
+    if (slash) mc_line(m, cx - 7.5f * u, cy - 8.5f * u, cx + 7.5f * u, cy + 9.0f * u, 1.2f * u, 0xE0565Cu, 1.0f);
+}
+
+static int ld_chat_paint(const ld_chat_view* v, ID3D12Resource** up_out, u32* w_out, u32* h_out, u32* pitch_out)
+{
+    const double M0 = 10.0, CW0 = 440.0, LH = 19.0, PADX = 12.0;
+    double k = (double)v->bh / 720.0;
+    if ((CW0 + 2.0 * M0) * k > (double)v->bw * 0.42) k = (double)v->bw * 0.42 / (CW0 + 2.0 * M0);
+    if (k < 0.5) k = 0.5;
+#define U(x) ((float)((x) * k))
+    HDC dc = CreateCompatibleDC(NULL);
+    if (!dc) return 0;
+    HFONT f_name = mc_font(14.0 * k, FW_SEMIBOLD, L"Segoe UI"), f_txt = mc_font(14.0 * k, FW_NORMAL, L"Segoe UI"),
+          f_hint = mc_font(12.0 * k, FW_NORMAL, L"Segoe UI");
+    /* the messages cut into lines first: the picture's height follows */
+    static wchar_t wl[LD_CHAT_LINES][4 * MPNET_CHAT_MAX + 32]; int wn[LD_CHAT_LINES], nl[LD_CHAT_LINES], at[LD_CHAT_LINES][3], ln[LD_CHAT_LINES][3];
+    int rows = 0;
+    const int maxw = (int)(U(CW0) - 2.0f * U(PADX));
+    for (int i = 0; i < v->n; i++) {
+        char full[sizeof v->text[0] + 24];
+        snprintf(full, sizeof full, "%s%s%s", v->name[i], v->name[i][0] ? ": " : "", v->text[i]);
+        wn[i] = MultiByteToWideChar(CP_UTF8, 0, full, -1, wl[i], 4 * MPNET_CHAT_MAX + 32) - 1;
+        if (wn[i] < 0) { wl[i][0] = 0; wn[i] = 0; }
+        nl[i] = wn[i] > 0 ? ld_chat_wrap(dc, f_txt, wl[i], wn[i], maxw, at[i], ln[i]) : 0;
+        rows += nl[i];
+    }
+    const int body = rows > 0 || v->typing;
+    const double VH = v->nv ? 24.0 : 0.0;
+    const double CH0 = (body ? 8.0 + (v->typing ? 20.0 : 0.0) + LH * (double)rows + (v->typing ? 8.0 + 26.0 + 18.0 : 0.0) + 6.0 : 0.0);
+    const int W = (int)ceil((CW0 + 2.0 * M0) * k), H = (int)ceil((CH0 + VH + (body && v->nv ? 6.0 : 0.0) + 2.0 * M0) * k);
+    BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    u8* alpha = (u8*)calloc((size_t)W * (size_t)H, 1);
+    if (!bmp || !bits || !alpha) { if (bmp) DeleteObject(bmp); free(alpha); DeleteObject(f_name); DeleteObject(f_txt); DeleteObject(f_hint); DeleteDC(dc); return 0; }
+    HGDIOBJ old_bmp = SelectObject(dc, bmp);
+    memset(bits, 0, (size_t)W * (size_t)H * 4u);
+    SetBkMode(dc, TRANSPARENT);
+    ld_mc mm = { (u8*)bits, alpha, W, H }; ld_mc* m = &mm;
+    const float X = U(M0), CW = U(CW0);
+    float y = U(M0);
+    if (v->nv) {   /* the voice icons: a small pill each, above the messages */
+        float x = X;
+        for (int i = 0; i < v->nv; i++) {
+            const float tw = mc_text(dc, f_hint, 0, 0, 0, v->vlabel[i], 0, 0.0f, 0);
+            const float x1 = x + U(30) + tw + U(10);
+            mc_rrect(m, x, y, x1, y + U(VH), U(12), 0x110D0Cu, 0.80f);
+            const unsigned col = v->vkind[i] == 0 ? 0x5BC86Au : v->vkind[i] == 1 ? 0xE2B86Au : 0x9C8F84u;
+            mc_mic(m, x + U(15), y + U(VH * 0.5 - 0.5), (float)k * 0.85f, col, v->vkind[i] == 2);
+            GdiFlush();
+            mc_text(dc, f_hint, x + U(28), y + U(VH * 0.5), v->vkind[i] == 2 ? 0xEFA85Au : 0xEDE6DDu, v->vlabel[i], 0, 0.0f, 1);
+            x = x1 + U(6);
+        }
+        y += U(VH + 6.0);
+    }
+    if (body) {
+        const float Y = y, CHp = U(CH0), R = U(8);
+        mc_rrect(m, X, Y, X + CW, Y + CHp, R, 0x110D0Cu, v->typing ? 0.86f : 0.70f);
+        if (v->typing) mc_ring(m, X, Y, X + CW, Y + CHp, R, 0x7A5C38u, 0.60f, U(1.0));
+        GdiFlush();
+        y = Y + U(8);
+        if (v->typing) { mc_text(dc, f_hint, X + U(PADX), y + U(9), 0xE2B86Au, v->head, 0, CW - U(2 * PADX), 1); y += U(20); }
+        for (int i = 0; i < v->n; i++) {
+            const int nlen = v->name[i][0] ? (int)MultiByteToWideChar(CP_UTF8, 0, v->name[i], -1, NULL, 0) : 0;   /* letters + 1: the ':' */
+            for (int j = 0; j < nl[i]; j++, y += U(LH)) {
+                char seg[4 * MPNET_CHAT_MAX + 32];
+                const float ym = y + U(LH * 0.5);
+                float x = X + U(PADX);
+                int from = at[i][j], cnt = ln[i][j];
+                if (j == 0 && nlen > 0 && cnt >= nlen) {   /* "Name:" in gold, then the text */
+                    ld_chat_utf8(wl[i], nlen, seg, sizeof seg);
+                    x += mc_text(dc, f_name, x, ym, 0xE2B86Au, seg, 0, 0.0f, 1);
+                    from += nlen; cnt -= nlen;
+                }
+                ld_chat_utf8(wl[i] + from, cnt, seg, sizeof seg);
+                mc_text(dc, f_txt, x, ym, v->name[i][0] ? 0xEDE6DDu : 0xEFA85Au, seg, 0, X + CW - U(PADX) - x, 1);
+            }
+        }
+        if (v->typing) {   /* the line being typed (its end shows when it is longer than the box) and the keys */
+            y += U(8);
+            mc_rrect(m, X + U(8), y, X + CW - U(8), y + U(26), U(6), 0x2A2220u, 0.95f);
+            mc_ring(m, X + U(8), y, X + CW - U(8), y + U(26), U(6), 0xC9A15Au, 0.80f, U(1.0));
+            GdiFlush();
+            char shown[sizeof v->input + 8]; snprintf(shown, sizeof shown, "%s|", v->input);
+            const float room = CW - U(2 * PADX + 8);
+            const char* s = shown;
+            while (*s && mc_text(dc, f_txt, 0, 0, 0, s, 0, 0.0f, 0) > room) { s++; while (((unsigned char)*s & 0xC0) == 0x80) s++; }
+            mc_text(dc, f_txt, X + U(PADX + 4), y + U(13), 0xFFFFFFu, s, 0, 0.0f, 1);
+            y += U(26 + 2);
+            mc_text(dc, f_hint, X + U(PADX), y + U(8), 0x9C8F84u, v->hint, 0, CW - U(2 * PADX), 1);
+        }
+    }
+    GdiFlush();
+#undef U
+    int ok = 0;
+    const u32 pitch = ((u32)W * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {0};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = (u64)pitch * (u64)H; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* up = NULL; u8* map = NULL;
+    D3D12_RANGE none = {0, 0};
+    if (g.dev && SUCCEEDED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&up))) {
+        if (SUCCEEDED(up->lpVtbl->Map(up, 0, &none, (void**)&map))) {
+            for (int yy = 0; yy < H; yy++) {
+                u8* o = map + (size_t)yy * pitch;
+                const u8* p = (const u8*)bits + (size_t)yy * (size_t)W * 4u;
+                const u8* a = alpha + (size_t)yy * (size_t)W;
+                for (int x = 0; x < W; x++, o += 4, p += 4) {
+                    const u32 al = a[x];
+                    o[0] = (u8)((p[2] * al + 127u) / 255u); o[1] = (u8)((p[1] * al + 127u) / 255u);
+                    o[2] = (u8)((p[0] * al + 127u) / 255u); o[3] = (u8)al;
+                }
+            }
+            up->lpVtbl->Unmap(up, 0, NULL);
+            ok = 1;
+        } else { up->lpVtbl->Release(up); up = NULL; }
+    }
+    SelectObject(dc, old_bmp);
+    DeleteObject(f_name); DeleteObject(f_txt); DeleteObject(f_hint);
+    DeleteObject(bmp); DeleteDC(dc); free(alpha);
+    *up_out = up; *w_out = (u32)W; *h_out = (u32)H; *pitch_out = pitch;
+    return ok;
+}
+
+static DWORD WINAPI ld_chat_worker(LPVOID arg)
+{
+    (void)arg;
+    static ld_chat_view v;
+    for (;;) {
+        WaitForSingleObject(s_chat.ev, INFINITE);
+        int have = 0;
+        EnterCriticalSection(&s_chat.cs);
+        if (s_chat.want_set) { v = s_chat.want; s_chat.want_set = 0; have = 1; }
+        LeaveCriticalSection(&s_chat.cs);
+        if (!have) continue;
+        ID3D12Resource* up = NULL; u32 w = 0, h = 0, pitch = 0;
+        const int ok = ld_chat_paint(&v, &up, &w, &h, &pitch);
+        EnterCriticalSection(&s_chat.cs);
+        if (s_chat.done) s_chat.done->lpVtbl->Release(s_chat.done);   /* never taken: never handed to the GPU */
+        s_chat.done = ok ? up : NULL;
+        if (!ok && up) up->lpVtbl->Release(up);
+        s_chat.dw = w; s_chat.dh = h; s_chat.dpitch = pitch; s_chat.dbw = v.bw; s_chat.dbh = v.bh;
+        LeaveCriticalSection(&s_chat.cs);
+        if (!ok) fprintf(stderr, "[chat] chat box picture failed\n");
+    }
+    return 0;
+}
+
+static int ld_chat_init(void)
+{
+    if (s_chat.st) return s_chat.st > 0;
+    s_chat.st = -1;
+    static const char k_chat_ps[] =
+        "Texture2D src : register(t0);\n"
+        "SamplerState point_clamp : register(s0);\n"
+        "cbuffer PP : register(b0) { float4 pp_uv; float4 pp_opt; };\n"
+        "struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
+        "float4 ps(V i) : SV_Target { return src.SampleLevel(point_clamp, i.uv, 0.0) * saturate(pp_opt.z); }\n";
+    ID3DBlob* ps = ld_pp_init() && s_pp.copy_vs ? ld_pp_compile(k_chat_ps, sizeof k_chat_ps - 1u, "chat_box", "ps", "ps_5_0") : NULL;
+    s_chat.pso = ps ? ld_pp_pipeline_ex(s_pp.copy_vs, ps, DXGI_FORMAT_R8G8B8A8_UNORM, 1) : NULL;
+    s_chat.pso_plain = ps ? ld_pp_pipeline_ex(s_pp.copy_vs, ps, DXGI_FORMAT_R8G8B8A8_UNORM, 0) : NULL;
+    if (ps) ps->lpVtbl->Release(ps);
+    if (!s_chat.pso || !s_chat.pso_plain) { fprintf(stderr, "[chat] no pipeline: no chat box\n"); return 0; }
+    InitializeCriticalSection(&s_chat.cs);
+    s_chat.ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    s_chat.th = s_chat.ev ? CreateThread(NULL, 0, ld_chat_worker, NULL, 0, NULL) : NULL;
+    if (!s_chat.th) { fprintf(stderr, "[chat] no worker thread: no chat box\n"); return 0; }
+    SetThreadPriority(s_chat.th, THREAD_PRIORITY_BELOW_NORMAL);
+    s_chat.st = 1;
+    fprintf(stderr, "[chat] chat box ready\n");
+    return 1;
+}
+
+static void ld_chat_close(const char* how, int send)
+{
+    if (!s_chat.typing) return;
+    if (send && s_chat.in_n > 0) {
+        char t[MPNET_CHAT_BYTES + 8];
+        int n = s_chat.in_n;   /* the letters that fit in MPNET_CHAT_BYTES */
+        while (n > 0 && WideCharToMultiByte(CP_UTF8, 0, s_chat.in, n, NULL, 0, NULL, NULL) > MPNET_CHAT_BYTES) n--;
+        ld_chat_utf8(s_chat.in, n, t, sizeof t);
+        if (mpnet_chat_send(t)) fprintf(stderr, "[chat] line sent (%d letters)\n", n);
+    }
+    s_chat.typing = 0; s_chat.in_n = 0; s_chat.in[0] = 0;
+    g_rsx_chat_typing = 0;
+    s_chat.kb_wait = 1; s_chat.close_ms = GetTickCount64();   /* the game's keyboard waits until the keys are up */
+    s_chat.esc_guard = 30;                                    /* frames: an Esc still on its way is not the game's */
+    fprintf(stderr, "[chat] chat line closed (%s)\n", how);
+}
+
+/* the typed letters since the last frame (rsx_host_window.h's ring) */
+static void ld_chat_take_keys(void)
+{
+    while (g_rsx_chat_q_r != g_rsx_chat_q_w) {
+        const unsigned c = g_rsx_chat_q[g_rsx_chat_q_r & 63];
+        InterlockedIncrement(&g_rsx_chat_q_r);
+        if (!s_chat.typing) continue;
+        if (GetTickCount64() - s_chat.open_ms < 150) continue;   /* the chat key's own letter */
+        if (c == 13) { ld_chat_close("Enter", 1); continue; }
+        if (c == 27) { ld_chat_close("Esc", 0); continue; }
+        if (c == 8) { if (s_chat.in_n > 0) s_chat.in[--s_chat.in_n] = 0; continue; }
+        if (c < 32 || c == 127) continue;
+        wchar_t w = (wchar_t)c;
+        if (c < 256) { const char b = (char)c; if (c >= 128 && MultiByteToWideChar(CP_ACP, 0, &b, 1, &w, 1) != 1) continue; }   /* an ANSI window */
+        if (s_chat.in_n < MPNET_CHAT_MAX) { s_chat.in[s_chat.in_n++] = w; s_chat.in[s_chat.in_n] = 0; }
+    }
+}
+
+/* Once per presented frame (draw 0 / 1): keys, voice, a new picture when what it shows changed. 1 = draw the box. */
+static int ld_chat_tick(void)
+{
+    if (!mpnet_on()) {   /* review 2026-12-02: never leave SELECT+L2 hidden or push-to-talk held without online play */
+        g_pad_voice_combo = 0;
+        if (s_chat.ptt_sent) { voice_ptt(0); s_chat.ptt_sent = 0; }
+        return 0;
+    }
+    ld_chat_keys();
+    const unsigned long long now = mpnet_now_ms();
+    const int f = ld_menu_focused();
+    /* voice: push-to-talk from the key or SELECT + L2 */
+    const int vmode = ld_voice_mode();
+    g_pad_voice_combo = vmode == 1 && !s_menu.open;
+    const int kptt = vmode == 1 && f && !s_chat.typing && s_chat.vk_ptt && (GetAsyncKeyState(s_chat.vk_ptt) & 0x8000) != 0;
+    const int ptt = vmode == 1 && (kptt || g_pad_voice_ptt);
+    if (ptt != s_chat.ptt_sent) { voice_ptt(ptt); s_chat.ptt_sent = ptt; }
+    const int vs = vmode ? voice_status() : 0;
+    /* text chat: the chat key opens the line */
+    const int chat_on = mpnet_chat_on();
+    if (s_chat.typing && (!chat_on || s_menu.open || !f)) ld_chat_close(!chat_on ? "chat off" : s_menu.open ? "the settings panel" : "window in the background", 0);
+    const int kd = chat_on && f && s_chat.vk_open && (GetAsyncKeyState(s_chat.vk_open) & 0x8000) != 0;
+    if (kd && !s_chat.open_was && !s_chat.typing && !s_chat.kb_wait && !s_menu.open) {
+        s_chat.typing = 1; s_chat.in_n = 0; s_chat.in[0] = 0; s_chat.open_ms = GetTickCount64();
+        g_rsx_chat_typing = 1;
+        fprintf(stderr, "[chat] chat line opened (%s)\n", s_chat.k_open);
+    }
+    s_chat.open_was = kd;
+    ld_chat_take_keys();
+    if (s_chat.typing) { g_pad_kb_block = 1; g_rsx_menu_owns_esc = 1; }
+    else if (s_chat.kb_wait) {   /* closed: the keyboard goes back to the game once Enter / Esc / the chat key are up */
+        const int held = (GetAsyncKeyState(VK_RETURN) & 0x8000) || (GetAsyncKeyState(VK_ESCAPE) & 0x8000) ||
+                         (s_chat.vk_open && (GetAsyncKeyState(s_chat.vk_open) & 0x8000));
+        if (!held || GetTickCount64() - s_chat.close_ms > 2000) { s_chat.kb_wait = 0; g_pad_kb_block = 0; }
+    }
+    if (s_chat.esc_guard && !s_chat.typing && !--s_chat.esc_guard && !s_menu.open && !s_menu.esc_guard) g_rsx_menu_owns_esc = 0;
+    /* what the box shows */
+    mpnet_chat_line l[LD_CHAT_LINES]; unsigned seq = 0;
+    const int n = chat_on ? mpnet_chat_get(l, LD_CHAT_LINES, &seq) : 0;
+    int first = n;
+    unsigned long long newest = 0;
+    if (!s_chat.typing)   /* closed: only the messages of the last 10 s */
+        for (int i = n - 1; i >= 0 && l[i].t_ms && now - l[i].t_ms < LD_CHAT_SHOW_MS; i--) { first = i; if (l[i].t_ms > newest) newest = l[i].t_ms; }
+    else first = 0;
+    const int vshow = (vs & 1) || (vs & 2) || ((vs & 4) && (ptt || vmode == 2));
+    const int show = !s_menu.open && !ld_menu_fading() && (s_chat.typing || first < n || vshow);
+    if (!show) { s_chat.shown = 0; return 0; }
+    if (!ld_chat_init()) return 0;
+    /* a hash of everything on the picture: a new one only when it changes */
+    unsigned key = 2166136261u;
+#define LD_HASH(p, sz) do { const unsigned char* q_ = (const unsigned char*)(p); for (size_t i_ = 0; i_ < (size_t)(sz); i_++) key = (key ^ q_[i_]) * 16777619u; } while (0)
+    LD_HASH(&seq, sizeof seq); LD_HASH(&first, sizeof first); LD_HASH(&s_chat.typing, sizeof s_chat.typing);
+    LD_HASH(s_chat.in, sizeof(wchar_t) * (size_t)s_chat.in_n); LD_HASH(&s_chat.in_n, sizeof s_chat.in_n);
+    { const int vb = (vs & 3) | (vshow && (vs & 4) ? 4 : 0); LD_HASH(&vb, sizeof vb); }
+    { const int sc = s_chat.typing ? mpnet_chat_scope() : 0; LD_HASH(&sc, sizeof sc); LD_HASH(&s_menu.lang, sizeof s_menu.lang); }
+#undef LD_HASH
+    if (key != s_chat.last_key || s_chat.req_bw != g.bb_w || s_chat.req_bh != g.bb_h) {
+        if (g.bb_w >= 320u && g.bb_h >= 180u) {
+            static ld_chat_view v;
+            memset(&v, 0, sizeof v);
+            v.bw = g.bb_w; v.bh = g.bb_h; v.seq = ++s_chat.req_seq;
+            for (int i = first; i < n; i++) {
+                snprintf(v.name[v.n], sizeof v.name[0], "%s", l[i].name);
+                snprintf(v.text[v.n], sizeof v.text[0], "%s", l[i].name[0] ? l[i].text : ML(l[i].text));
+                v.n++;
+            }
+            v.typing = s_chat.typing;
+            if (v.typing) {
+                ld_chat_utf8(s_chat.in, s_chat.in_n, v.input, (int)sizeof v.input);
+                const int sc = mpnet_chat_scope();
+                snprintf(v.head, sizeof v.head, "%s", ML(sc == 1 ? "Party chat" : sc == 2 ? "Match chat" : "Not in a party or match"));
+                snprintf(v.hint, sizeof v.hint, "%s", ML("Enter: send   Esc: close"));
+            }
+            if (vs & 1) { v.vkind[v.nv] = 0; snprintf(v.vlabel[v.nv++], sizeof v.vlabel[0], "%s", ML("Talking")); }
+            if (vs & 2) { v.vkind[v.nv] = 1; snprintf(v.vlabel[v.nv++], sizeof v.vlabel[0], "%s", ML("Voice")); }
+            if ((vs & 4) && vshow && v.nv < 2) { v.vkind[v.nv] = 2; snprintf(v.vlabel[v.nv++], sizeof v.vlabel[0], "%s", ML("No microphone")); }
+            EnterCriticalSection(&s_chat.cs);
+            s_chat.want = v; s_chat.want_set = 1;
+            LeaveCriticalSection(&s_chat.cs);
+            SetEvent(s_chat.ev);
+            s_chat.req_bw = g.bb_w; s_chat.req_bh = g.bb_h;
+        }
+        s_chat.last_key = key;
+    }
+    /* the fade: messages only (no typing, no voice icon) fade out over the last second of the newest one */
+    s_chat.alpha = 1.0f;
+    if (!s_chat.typing && !vshow && newest) {
+        const unsigned long long age = now - newest;
+        if (age + 1000ull > LD_CHAT_SHOW_MS) s_chat.alpha = mc_c01((float)(LD_CHAT_SHOW_MS - age) / 1000.0f);
+    }
+    s_chat.shown = 1;
+    return 1;
+}
+
+/* The box over the frame's rect (0, 0, dw, dh) of swap-chain buffer bbi (RENDER_TARGET), bottom-left. */
+static void ld_chat_draw(u32 bbi, u32 dw, u32 dh)
+{
+    if (s_chat.st <= 0 || !s_chat.shown || dw < 320u || dh < 180u) return;
+    { ID3D12Resource* up; u32 w, h, pitch, bw, bh;
+      EnterCriticalSection(&s_chat.cs);
+      up = s_chat.done; s_chat.done = NULL; w = s_chat.dw; h = s_chat.dh; pitch = s_chat.dpitch; bw = s_chat.dbw; bh = s_chat.dbh;
+      LeaveCriticalSection(&s_chat.cs);
+      if (up) {
+          D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+          D3D12_RESOURCE_DESC rd = {0};
+          rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1;
+          rd.MipLevels = 1; rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
+          ID3D12Resource* tex = NULL;
+          if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                  D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&tex))) up->lpVtbl->Release(up);
+          else {
+              if (s_chat.up) retire_texture(s_chat.up);     /* may still feed a frame the GPU has not run */
+              if (s_chat.tex) retire_texture(s_chat.tex);
+              s_chat.up = up; s_chat.tex = tex;
+              D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+              src.pResource = up; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+              src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+              src.PlacedFootprint.Footprint.Width = w; src.PlacedFootprint.Footprint.Height = h;
+              src.PlacedFootprint.Footprint.Depth = 1; src.PlacedFootprint.Footprint.RowPitch = pitch;
+              dst.pResource = tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = 0;
+              LD_CL(CopyTextureRegion, &dst, 0, 0, 0, &src, NULL);
+              ld_pp_barrier(tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+              s_chat.w = w; s_chat.h = h; s_chat.tex_bw = bw; s_chat.tex_bh = bh;
+          }
+      } }
+    if (!s_chat.tex || s_chat.tex_bw != g.bb_w || s_chat.tex_bh != g.bb_h) return;   /* this size's picture is not made yet */
+    if (s_chat.w > dw || s_chat.h > dh || s_chat.alpha <= 0.004f) return;
+    const float c[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, s_chat.alpha, 0.0f };
+    D3D12_GPU_VIRTUAL_ADDRESS va;
+    if (!ld_pp_room(c, 2, 1, 0, &va)) return;
+    srv_write(SRV_PP_BASE + LD_PP_N, s_chat.tex);   /* the copy pass's scratch slot (as the party panel) */
+    const D3D12_GPU_DESCRIPTOR_HANDLE table = ld_pp_table(SRV_PP_BASE + LD_PP_N, SRV_WHITE, SRV_WHITE);
+    if (!table.ptr) return;
+    const u32 x = (u32)(10.0f * (float)g.bb_h / 720.0f + 0.5f);
+    const u32 bottom = (u32)((float)dh * 0.78f);
+    if (s_chat.h > bottom) return;
+    const u32 y = bottom - s_chat.h;
+    if (x + s_chat.w > dw) return;
+    if (ld_fgui_begin())   /* frame generation: into the overlay's layer */
+        ld_pp_draw(s_chat.pso_plain, table, va, rtv_handle(LD_RTV_PP + LD_PP_UI), x, y, s_chat.w, s_chat.h);
+    else
+        ld_pp_draw(s_chat.pso, table, va, rtv_handle(bbi), x, y, s_chat.w, s_chat.h);
+}
+
+/* host/trophies: the panel (above) and the trophy popup; 2026-12-02: the party panel and the chat box. Same contract
+ * as before: draw 0 = the frame's work, 1 = that and the drawing, 2 = the drawing only; returns 1 when something is to
+ * be drawn. */
 static int ld_menu_present(u32 bbi, u32 dw, u32 dh, int draw)
 {
     const int toast = draw == 2 ? (s_toast.st > 0 && s_toast.cur >= 0) : ld_toast_tick();
     const int panel = ld_menu_present_panel(bbi, dw, dh, draw);
+    const int party = draw == 2 ? (s_party.st > 0 && s_party.shown) : ld_party_tick();
+    const int chat = draw == 2 ? (s_chat.st > 0 && s_chat.shown) : ld_chat_tick();
     if (toast && draw != 0) ld_toast_draw(bbi, dw, dh);
-    return panel || toast;
+    if (party && draw != 0) ld_party_draw(bbi, dw, dh);
+    if (chat && draw != 0) ld_chat_draw(bbi, dw, dh);
+    return panel || toast || party || chat;
 }
 #endif

@@ -25,13 +25,13 @@ anyone can run (no Sony servers): see [Online multiplayer](#online-multiplayer).
 
 ## Download (ready to play)
 
-The [Releases](../../releases/latest) page has **GodOfWarAscension-0.2.0-windows.zip**: extract it anywhere and run the launcher. You still need your own copy of the game. Already playing an older version? Extract it **over your old folder**, or into a new folder and start the launcher once: your saves are copied over.
+The [Releases](../../releases/latest) page has **GodOfWarAscension-0.2.1-windows.zip**: extract it anywhere and run the launcher. You still need your own copy of the game. Already playing an older version? Extract it **over your old folder**, or into a new folder and start the launcher once: your saves are copied over.
 
 The ready-made build includes the hand-written native SPU code, so it is faster in heavy fights than a build made from this source alone.
 
 ## What has been fixed so far
 
-Highlights from 0.1.0 (2026-10-30) to 0.2.0. The full list is in [CHANGELOG.md](CHANGELOG.md).
+Highlights from 0.1.0 (2026-10-30) to 0.2.1. The full list is in [CHANGELOG.md](CHANGELOG.md).
 
 **Speed**
 - More of the game runs as real PC code (SPU jobs rewritten natively): much faster on 4-8 core CPUs (0.1.12, 0.1.22).
@@ -50,6 +50,7 @@ Highlights from 0.1.0 (2026-10-30) to 0.2.0. The full list is in [CHANGELOG.md](
 - Freezes where the picture stopped but the sound kept playing (0.1.13, 0.1.25).
 - Freezes every few seconds on 8-core CPUs (0.1.23), start-up hang with SPU MLAA on (0.1.24), boot crash (0.1.10), "Not Responding" window (0.1.27).
 - Falling through the floor on slower PCs (0.1.20).
+- Crash at start on GPUs without the depth bounds test, for example many Intel GPUs (0.2.1).
 
 **Graphics**
 - Missing floors and objects, garbled scenery, striped textures, white patches on Kratos's face at high resolutions, glowing blobs on NVIDIA, blown-out lighting on AMD, rooftop shimmer.
@@ -60,6 +61,7 @@ Highlights from 0.1.0 (2026-10-30) to 0.2.0. The full list is in [CHANGELOG.md](
 - Controllers: full stick range on diagonals, right-stick evade, controllers that stopped after cutscenes, wireless controllers that froze during heavy vibration (0.1.31).
 - Saves: backups while you play, export and import, the autosave that went to the wrong folder (0.1.27), and saves carried over automatically when you install a new version in a new folder (0.1.30).
 - In-game settings menu (F1 or hold SELECT), trophies with a Trophies page in the launcher, 120 FPS and unlocked frame rate limits, saving in long sessions fixed (0.2.0).
+- Online: private matches with Ready / Start (3 to 8 players), text chat, multiplayer tutorial skipped (0.2.1).
 - US disc support, game folder or .iso picked directly (no RPCS3 decrypting), FAT32 split files joined, cheats and patches with tick boxes, PT-BR translation mod, 1.04 sound mix, skip intro and story movies.
 
 ## Performance

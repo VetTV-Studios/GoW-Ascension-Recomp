@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from .config import (CONFIG_DIR, FPS_LIMIT, GAME_EXE, GAME_ID, GAME_IDS, HERE, INGAME_FILE, KNOWN_SWITCHES, LANGUAGES, LANGUAGES_US, MAC, MP_MODES,
                      ROOT, SWITCHES, US_ID, fps_limit, mp_map_choices, WINDOWS, asset,
-                     INSTALL, SHARED_CONFIG_FILE, VERSION)
+                     INSTALL, SHARED_CONFIG_FILE, VERSION, VOICE_CHAT_SHOWN, VOICE_KEYS, VOICE_MODES)
 from .i18n import current, tr
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -703,10 +703,11 @@ def split_invite(text):
     return code, host
 
 
-def online_environment(s, env):
+def online_environment(s, env, switches=None):
     """The online settings as the online runtime reads them (kit mpnet.c / sysNet.c). Online, every player must
     load the same game data (it is part of the matchmaking key): no mods, so a skip-intro archive built by one
     launcher version never splits players from another."""
+    chat_environment(s, env, switches)
     env['PS3_MPNET'] = '1'
     env['PS3_NET_ONLINE'] = '1'
     server = (s.get('online_server') or '').strip()
@@ -748,9 +749,32 @@ def online_environment(s, env):
             env[ONLINE_DROPPED_KEY] = '|'.join(dropped)
 
 
+def chat_environment(s, env, switches=None):
+    """Text and voice chat (2026-12-02): passed only to a build that reads them (runtime_switches). PS3_CHAT=0 starts
+    text chat off; PS3_VOICE_MODE 0 off / 1 push-to-talk / 2 open mic; PS3_VOICE_VOLUME 0..200 (%); PS3_VOICE_KEY the
+    push-to-talk key (left out: the game picks V or the first key its key map leaves free). The in-game menu's Chat
+    category changes them while playing and writes them back (config.INGAME_CHOICES)."""
+    if switches is None:
+        switches = runtime_switches(play_exe(s))
+    for key in ('PS3_CHAT', 'PS3_VOICE_MODE', 'PS3_VOICE_VOLUME', 'PS3_VOICE_KEY'):
+        env.pop(key, None)
+    if 'PS3_CHAT' in switches:
+        env['PS3_CHAT'] = '0' if str(s.get('chat', '1')) == '0' else '1'
+    if 'PS3_VOICE_MODE' in switches:
+        mode = str(s.get('voice_mode', '1')) if VOICE_CHAT_SHOWN else '0'   # 0.2.1: voice chat hidden + off
+        env['PS3_VOICE_MODE'] = mode if mode in dict(VOICE_MODES) else '1'
+    if 'PS3_VOICE_VOLUME' in switches:
+        vol = str(s.get('voice_volume', '100'))
+        env['PS3_VOICE_VOLUME'] = vol if vol.isdigit() and 0 <= int(vol) <= 200 else '100'
+    key = str(s.get('voice_key', '') or '')
+    if 'PS3_VOICE_KEY' in switches and key and key in dict(VOICE_KEYS) and VOICE_CHAT_SHOWN:
+        env['PS3_VOICE_KEY'] = key
+
+
 # The patches the game allows online (kit libs/network/mpnet.c, list `fair`): keep the two lists the same.
 ONLINE_FAIR_PATCHES = ('Unlock FPS', 'Disable Depth of Field', 'Disable Motion Blur', 'Disable MLAA',
-                       'Disable SPU MLAA - God of War: Ascension (01)')
+                       'Disable SPU MLAA - God of War: Ascension (01)',
+                       'Offline Multiplayer: skip the tutorial')
 ONLINE_DROPPED_KEY = 'PS3_LAUNCHER_ONLINE_DROPPED'   # read by the launcher only (the status line)
 
 
@@ -913,6 +937,11 @@ def game_environment(s, switches=None):
         env['PS3_PADMAP'] = padmap_env(s['padmap'])
     if 'PS3_PAD_DEADZONE' in switches:
         env['PS3_PAD_DEADZONE'] = s['pad_deadzone']
+    # Controller driver and vibration (GitHub issue 33, 2026-11-23). setdefault: an extra_env line still wins.
+    if 'PS3_PAD_RAWINPUT' in switches and s.get('pad_rawinput', '0') == '1':
+        env.setdefault('PS3_PAD_RAWINPUT', '1')
+    if 'PS3_PAD_RUMBLE' in switches and s.get('pad_rumble', '1') == '0':
+        env.setdefault('PS3_PAD_RUMBLE', '0')
     root = disc_root(s)
     if root:
         env['PS3_VFS_ROOT'] = str(root)
@@ -942,7 +971,7 @@ def game_environment(s, switches=None):
             if k.strip():
                 env[k.strip()] = v.strip()
     if online_on(s):
-        online_environment(s, env)   # after the extra variables: the Online page wins over old typed lines
+        online_environment(s, env, switches)   # after the extra variables: the Online page wins over old typed lines
         online = compose_online_mods(s)   # online: no mods, except the 1.04 sound mix (same data hash)
         if online:
             env['PS3_MODS'] = ';'.join(online)
@@ -1710,7 +1739,8 @@ def prepare_game(s, status=lambda m: None):
         backup_saves()
     apply_save_settings(s)
     status(tr('Preparing the mods…'))
-    return game_environment(s), mounted
+    env = game_environment(s)
+    return env, mounted
 
 
 def _spawn(s, env, log):

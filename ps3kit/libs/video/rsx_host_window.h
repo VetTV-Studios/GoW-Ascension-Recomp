@@ -192,11 +192,27 @@ static HWND rsx_host_window_create(const char* cls, unsigned width, unsigned hei
     return hwnd;
 }
 
+/* Text chat (2026-12-02, rsx_ingame_menu.h): while g_rsx_chat_typing, the typed characters (WM_CHAR, the window's
+ * ANSI code page; Enter = 13, Backspace = 8, Esc = 27) go into this ring instead of the window: one writer (the
+ * window's thread), one reader (the frame's thread). */
+__declspec(selectany) volatile long g_rsx_chat_typing;
+__declspec(selectany) volatile long g_rsx_chat_q_w, g_rsx_chat_q_r;
+__declspec(selectany) volatile unsigned short g_rsx_chat_q[64];
+
 /* The window messages handled here: F11 / Alt+Enter, and a click that gives
  * an embedded window the keyboard. Returns 1 when the message is consumed. */
 static int rsx_host_window_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+    case WM_CHAR:
+        if (g_rsx_chat_typing) {
+            if (g_rsx_chat_q_w - g_rsx_chat_q_r < 64) {
+                g_rsx_chat_q[g_rsx_chat_q_w & 63] = (unsigned short)wp;
+                InterlockedIncrement(&g_rsx_chat_q_w);
+            }
+            return 1;
+        }
+        break;
     case WM_SYSKEYDOWN:
         if (wp == VK_RETURN && (lp & (1 << 29))) { rsx_host_window_set_fullscreen(hwnd, !s_hw_fullscreen); return 1; }
         break;

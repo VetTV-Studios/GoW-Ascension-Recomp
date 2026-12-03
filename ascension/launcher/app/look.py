@@ -1115,8 +1115,11 @@ class Look:
         if self.has('PS3_NO_SHADOWS'):   # 2026-11-22: dynamic shadows off (flatter look), off by default
             if not self.has('LD_AO') and not self.has('LD_FULLRES_FX'):
                 self.section(f, tr('Lighting'))
-            self.check(f, 'no_shadows', tr('Disable dynamic shadows (flatter look)'),
-                       tr("The game stops drawing its real-time shadow maps; the scene looks brighter and flatter. Can also be switched while playing (F1 menu, Display)."), badge=tr('NEW'))
+            # 2026-11-23 (tester read "Disable" as "turn on"): shown as "Dynamic shadows", on = drawn, as the F1 menu
+            # words it. The setting stays no_shadows ('1' = off), so the toggle stores '0' when on.
+            self.row(f, tr('Dynamic shadows'),
+                     W.Toggle(self, f, self.var('no_shadows'), on='0', off='1', bg=PANEL),
+                     tr("On: the game draws its real-time shadows, as on the PS3. Off: no shadows, the scene looks brighter and flatter, and some PCs get a few more frames per second. Can also be switched while playing (F1 menu, Display)."), tr('NEW'))
         if self.has('LD_UBER'):   # host uber5: the ubershader, opt-in (game.game_environment sets its switches)
             self.section(f, tr('Shaders'))
             self.check(f, 'uber_shaders', tr('Fewer shader stutters (NVIDIA, experimental)'),

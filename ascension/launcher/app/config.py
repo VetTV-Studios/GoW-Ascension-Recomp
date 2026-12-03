@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-VERSION = '0.2.0'   # the port release (BilalReloaded); was the launcher's own 0.2
+VERSION = '0.2.1'   # the port release (BilalReloaded); was the launcher's own 0.2
 APP_NAME = 'God of War: Ascension'
 GAME_ID = 'BCES01741'      # the European disc the port is built from
 US_ID = 'BCUS98232'        # the US disc: the same program 16 bytes on (app/us_eboot.py converts its EBOOT)
@@ -113,7 +113,8 @@ SWITCHES = ('LD_PERF_OVERLAY', 'PS3_FPS_LIMIT', 'PS3_FULLSCREEN', 'PS3_WINDOW_SI
             'PS3_ANISO', 'PS3_RSX', 'PS3_RSX_RENDERER', 'LD_SMAA', 'LD_SHARPEN', 'LD_VIBRANCE', 'PS3_HOST_PIN', 'PS3_CPU_LIMIT',
             'PS3_DISPLAY_MATCH', 'PS3_PATCHES', 'PS3_PATCH_LIST', 'LD_PSO_PRECOMPILE',
             'PS3_QUIT_HOLD_MS', 'OCCL', 'FSR3_NATIVE_AA', 'FSR3_FG', 'PS3_MP_MODE', 'LD_UBER', 'LD_AO', 'LD_FULLRES_FX', 'GP_PULL',
-            'PS3_INGAME_SETTINGS', 'LD_MENU_LANG', 'PS3_NO_SHADOWS')
+            'PS3_INGAME_SETTINGS', 'LD_MENU_LANG', 'PS3_NO_SHADOWS', 'PS3_PAD_RAWINPUT', 'PS3_PAD_RUMBLE',
+            'PS3_CHAT', 'PS3_VOICE_MODE', 'PS3_VOICE_VOLUME', 'PS3_VOICE_KEY')
 # What the source of this build reads, for when the executable cannot be looked at.
 KNOWN_SWITCHES = frozenset(SWITCHES[:12])
 # The game's clock steps 1/30 s a frame: a higher limit is faster gameplay, so
@@ -150,8 +151,11 @@ SHORT_LABELS = {
     'scale_filter': [('linear', 'Smooth'), ('nearest', 'Sharp'), ('fsr', 'FSR 1')],
 }
 # Home's "New in" line: three short items of this release.
-NEWS = ('Big performance update', 'In-game settings menu: F1 or hold SELECT', '120 FPS (experimental)',
-        'Trophies', 'Disable dynamic shadows', 'Long sessions no longer stop saving')
+NEWS = ('Fix: crash at start on some Intel GPUs',
+        'Private party: Ready / Start, 3 players',
+        'Text chat online',
+        'Online: skip the multiplayer tutorial',
+        'Floor squares and Delphi sky fixed')
 
 # Video. The renderer: RPCS3's RSX (ps3recomp gpu/, a build with
 # -DASCENSION_RPCS3_RSX=ON) or live draw. On macOS, Vulkan is MoltenVK and
@@ -180,9 +184,18 @@ ANISO_LEVELS = [('0', "The game's"), ('2', '2x'), ('4', '4x'), ('8', '8x'), ('16
 # game closes. The file holds the launcher's own keys and values:
 #   {"format": 1, "settings": {"fsr": "aa", "sharpen": "60", "fps_cap": "30"}}
 INGAME_FILE = CONFIG_FILE.parent / 'ingame-settings.json'
+# Online chat (2026-12-02): text chat on / off, voice chat mode and volume (PS3_CHAT, PS3_VOICE_MODE,
+# PS3_VOICE_VOLUME), the push-to-talk key (PS3_VOICE_KEY; '' = the game picks V or the first free key). The in-game
+# menu's Chat category uses the same keys and values.
+VOICE_MODES = [('0', 'Off'), ('1', 'Push-to-talk'), ('2', 'Open mic')]
+VOICE_CHAT_SHOWN = False   # 0.2.1: voice chat does not work yet: no voice rows, PS3_VOICE_MODE=0 (True: shown again)
+VOICE_VOLUMES = [('0', '0%'), ('50', '50%'), ('100', '100%'), ('150', '150%'), ('200', '200%')]
+VOICE_KEYS = [('', 'Automatic (V, or the first free key)'), ('V', 'V'), ('B', 'B'), ('N', 'N'), ('M', 'M'),
+              ('CapsLock', 'Caps Lock'), ('LAlt', 'Left Alt'), ('Mouse4', 'Mouse button 4'), ('Mouse5', 'Mouse button 5')]
 INGAME_CHOICES = {'fsr': FSR_MODES, 'smaa': ON_OFF, 'sharpen': SHARPEN_LEVELS, 'vibrance': VIBRANCE_LEVELS,
                   'fps_cap': FPS_CAPS, 'perf_overlay': ON_OFF, 'render_scale': RENDER_SCALES,
-                  'aniso': ANISO_LEVELS, 'vsync': ON_OFF, 'no_shadows': ON_OFF}
+                  'aniso': ANISO_LEVELS, 'vsync': ON_OFF, 'no_shadows': ON_OFF,
+                  'chat': ON_OFF, 'voice_mode': VOICE_MODES, 'voice_volume': VOICE_VOLUMES}
 
 # Controls: the PS3 pad's controls, grouped as the Controls page shows them,
 # with what they do in the game where that is certain. The ids are
@@ -303,6 +316,9 @@ DEFAULTS = {
     'title_id': '',   # the prepared disc: BCES01741 (Europe) or BCUS98232 (USA); '' = not known yet (Europe)
     'esc_quits': '0', 'language': '18', 'voice_language': 'same', 'enter_button': 'cross', 'subtitles': '1',
     'keymap': KEY_PRESETS['pc'], 'padmap': PAD_DEFAULTS, 'pad_deadzone': '24',
+    # GitHub issue 33 (2026-11-23): some USB dongles / two-pad setups give no input with SDL's XInput driver.
+    'pad_rawinput': '0',   # '1' sets PS3_PAD_RAWINPUT=1: SDL's own controller drivers (RawInput / WGI)
+    'pad_rumble': '1',   # '0' sets PS3_PAD_RUMBLE=0: no vibration
     'mods_dir': str(ROOT / 'mods'), 'mods_enabled': ['@skip-intro'], 'mods_order': [],
     'rpcs3_patches': [],
     # '1' once the patches were ticked on a game that switches them as it
@@ -319,6 +335,9 @@ DEFAULTS = {
     'gp_pull': '0',   # GP_PULL=1 + W_VDIRECT=3: GPU vertex decoding (2026-11-22, 0.2.0, experimental, off by default)
     'smooth_glow': '1',   # LD_FULLRES_FX: full-resolution glow above 1x (on in the game by default; '0' sets LD_FULLRES_FX=0)
     'uber_shaders': '0',   # LD_UBER + LD_UBER_BUDGET + LD_UBER_FAST: ubershader stand-ins while a shader is built (host uber5; NVIDIA only, off by default)
+    # HD texture pack (2026-11-24, app/texpack.py): LD_TEX_PACK + LD_TEX_PACK_MB + LD_TEX_PACK_PRELOAD, only for a
+    # build that reads packs. texpack_dir: the pack's folder (where it is, or gamedata\texpacks\<name>); '' = none.
+    'texpack_dir': '', 'texpack_on': '0',
     'cpu_limit': '0',  # PS3_CPU_LIMIT: testing only, run on fewer cores (0 = all)
     'game_window': 'own', 'hide_while_playing': '0',
     'backup_saves': '1', 'music': '1', 'extra_env': '', 'ui_language': 'auto',
@@ -331,6 +350,7 @@ DEFAULTS = {
     'online': '0', 'online_server': '', 'online_name': '', 'online_port': '3658', 'online_party': '',
     'online_exe': '',       # the online build while it is separate from game_exe; '' = game_exe
     'online_discord': '1', 'online_discord_exe': '',   # Discord presence helper; '' = <port>\\discord\\gowa_discord.exe
+    'chat': '1', 'voice_mode': '1', 'voice_volume': '100', 'voice_key': '',   # online chat (2026-12-02; VOICE_MODES)
 }
 
 
@@ -444,4 +464,4 @@ def save_settings(values):
 
 # The community servers the Online page always offers (2026-11-13); each one's own list (GET /api/servers,
 # kept on its admin page) is added when the page loads. (name, address, region)
-KNOWN_SERVERS = ()   # public source: no built-in server addresses (type one, use an invite code, or a LAN server)
+KNOWN_SERVERS = ()   # 0.1.32 release: no server addresses built in (players type one, use LAN or host their own)

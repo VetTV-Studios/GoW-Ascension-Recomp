@@ -284,6 +284,10 @@ static void pad_keymap_load(void)
     printf("[cellPad] PS3_KEYMAP: %d key(s) bound\n", bound);
 }
 
+/* Text chat (2026-12-02, rsx_ingame_menu.h): 1 while the player types a chat line (and until the keys that ended it
+ * are let go). The keyboard then gives the game a released pad; controllers are not touched. */
+volatile long g_pad_kb_block;
+
 /* The keyboard as one pad, into *hs. Returns 0 (and a centred, released pad)
  * when no window of this process is in front, so a key held while alt-tabbing
  * never stays down. */
@@ -293,7 +297,7 @@ static int pad_read_keyboard(PadHostState* hs)
     hs->analog_lx = hs->analog_ly = hs->analog_rx = hs->analog_ry = 128;
     static int off = -1;
     if (off < 0) off = getenv("PAD_NO_KEYBOARD") ? 1 : 0;
-    if (off || !pad_host_window_focused()) return 0;
+    if (off || g_pad_kb_block || !pad_host_window_focused()) return 0;
     if (s_keymap_on < 0) pad_keymap_load();
 
     u16 btns = 0;

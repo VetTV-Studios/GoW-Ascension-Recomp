@@ -467,6 +467,8 @@ typedef struct {
     u32 packed_w, packed_h, packed_remap, packed_gen;
     int packed_valid;
     u32 depth_seq;             /* LD_ZREAD_RECENT: g_ld_write_seq of its last depth write */
+    int clear_far;             /* LD_ZCLEAR_READ: its last depth clear was to 1.0 (holds only while
+                                * had_write and snapshot_valid are 0: no depth draw since) */
 } zdepth_t;
 /* LD_RES_SCALE: host pixels per guest pixel (see g_ld_rs). */
 static inline u32 ld_sc(const surface_t* s) { return s->sc ? s->sc : 1u; }
@@ -1730,6 +1732,7 @@ static u64 g_ld_texture_cache_evictions = 0;
 static u64 g_ld_texture_decode_fail = 0;
 static u64 g_ld_zdepth_srv_binds = 0;
 static u64 g_ld_zdepth_srv_reject_no_write = 0;
+static u64 g_ld_zclear_white_binds = 0;   /* LD_ZCLEAR_READ: clear-only zetas read as 1.0 */
 static u64 g_ld_vtex_binds = 0;
 static u64 g_ld_vtex_uploads = 0;
 static u64 g_ld_vtex_refreshes = 0;
@@ -2289,11 +2292,16 @@ static DXGI_FORMAT ld_surface_dxgi(u32 color_format)
  * (OPTIONS2); elsewhere it stays off. LD_DEPTH_BOUNDS=0: ignored, as before. */
 static int g_ld_depth_bounds_ok;                       /* device support, set at init */
 static ID3D12Device2* g_ld_dev2;
-static int ld_depth_bounds_active(void)
+/* This run can make pipelines with the bounds test (device + LD_DEPTH_BOUNDS). */
+static int ld_depth_bounds_usable(void)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("LD_DEPTH_BOUNDS"); on = !(e && e[0] == '0'); }
-    return on && g_ld_depth_bounds_ok && g_ld_dev2 && g.depth &&
+    return on && g_ld_depth_bounds_ok && g_ld_dev2;
+}
+static int ld_depth_bounds_active(void)
+{
+    return ld_depth_bounds_usable() && g.depth &&
            (rsx_dsp_reg(&g.rsx, 0x0380u) & 1u);
 }
 
@@ -9767,6 +9775,14 @@ static void ld_job_slow(void);   /* LD_PSO_WAIT_FAST, below */
 static HRESULT ld_create_pso_depth_bounds(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
                                           ID3D12PipelineState** out)
 {
+    /* No bounds test on this GPU (Intel UHD 6xx and others: no ID3D12Device2
+     * from the OPTIONS2 check), but a recipe recorded on another PC asks for
+     * it: the plain pipeline. 0.2.0 crashed here (null g_ld_dev2) while
+     * building the shipped recipes before the game started. */
+    if (!g_ld_dev2) {
+        *out = NULL;
+        return g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, pd, &IID_ID3D12PipelineState, (void**)out);
+    }
     struct {
         LD_PSS(ID3D12RootSignature*) root;
         LD_PSS(D3D12_SHADER_BYTECODE) vs;
@@ -10592,7 +10608,8 @@ static void ld_recipes_start(void)
      * one; recipes are found again after a torn one by their magic. Each of
      * this PC's files is cut after its last whole entry before anything is
      * appended. */
-    u32 nr = 0;
+    u32 nr = 0, nr_db_skip = 0;
+    const int db_usable = ld_depth_bounds_usable();   /* the device check ran before this thread started */
     size_t rvalid = 0;   /* this PC's recipe file: where its last whole record ends */
     const size_t total = rsz[0] / sizeof(ld_recipe) + rsz[1] / sizeof(ld_recipe);
     ld_recipe* list = total ? (ld_recipe*)malloc(total * sizeof *list) : NULL;
@@ -10609,8 +10626,16 @@ static void ld_recipes_start(void)
             o += sizeof(ld_recipe);
             if (!ship) rvalid = o;
             if (r.gen != LD_RECIPE_GEN || nr >= total) continue;
-            if (ld_rset_add(ld_recipe_key(&r))) list[nr++] = r;
+            if (ld_rset_add(ld_recipe_key(&r))) {
+                /* a bounds-test pipeline (recorded on a GPU with the test) is
+                 * never asked for here: no draw sets depth_bounds_on */
+                if (r.rs.depth_bounds_on && !db_usable) { nr_db_skip++; continue; }
+                list[nr++] = r;
+            }
         }
+    if (nr_db_skip)
+        fprintf(stderr, "[pso-warm] %u recorded pipelines use the depth bounds test, which this GPU lacks: not built\n",
+                nr_db_skip);
     {   char cut[MAX_PATH];
         if (tb[0] && tvalid < tsz[0] && ld_recipe_file(cut, "hlsl", 0)) ld_file_cut(cut, tvalid, tsz[0]);
         if (rb[0] && list && rvalid < rsz[0] && ld_recipe_file(cut, "recipes", 0)) ld_file_cut(cut, rvalid, rsz[0]);
@@ -24935,7 +24960,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             for (u32 i = 0; i < g.n_zdepths; i++)
                 if (g.zdepths[i].location == t.location &&
                     g.zdepths[i].offset == t.offset &&
-                    (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid)) {
+                    (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid ||
+                     (g.zdepths[i].clear_far && bf == TEX_FMT_DEPTH24_D8))) {   /* LD_ZCLEAR_READ */
                     /* LD_ZREAD_RECENT: an ARGB8 read takes the colour when
                      * that was written after the depth (same memory). */
                     if (bf == TEX_FMT_A8R8G8B8 && ld_color_written_after(t.location, t.offset,
@@ -25148,17 +25174,21 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             if (!seen && n_surf_used < SRV_TABLE_SIZE) surf_used[n_surf_used++] = (u32)sampled;
         } else {
             int sampled_depth = -1;
+            int white_depth = 0;   /* LD_ZCLEAR_READ: a zeta only cleared to 1.0 since its last snapshot */
             const u32 texture_base_fmt =
                 t.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
             /* Mirror the replay-proven depth-RT contract: address and format
              * must match, and the pass must have executed a depth-writing draw.
-             * Clear-only zetas intentionally fall through to guest VRAM. */
+             * Clear-only zetas intentionally fall through to guest VRAM
+             * (LD_ZCLEAR_READ: except a clear to 1.0, which reads as 1.0). */
             if (texture_base_fmt == TEX_FMT_DEPTH24_D8)
                 for (u32 i = 0; i < g.n_zdepths; i++)
                     if (g.zdepths[i].location == t.location &&
                         g.zdepths[i].offset == t.offset &&
                         (current_zslot != 1 + i || self_zeta_read)) {
-                        if (zdepth_snapshot(1 + i))
+                        if (g.zdepths[i].clear_far && !g.zdepths[i].had_write && !g.zdepths[i].snapshot_valid)
+                            white_depth = 1;
+                        else if (zdepth_snapshot(1 + i))
                             sampled_depth = (int)i;
                         else {
                             g_ld_zdepth_srv_reject_no_write++;
@@ -25192,7 +25222,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                         if (zdepth_pack(1 + i, t.remap)) packed_depth = (int)i;
                         break;
                     }
-            if (packed_depth >= 0) {
+            if (white_depth) {
+                slots[u] = SRV_WHITE;   /* LD_ZCLEAR_READ: the cleared far depth */
+                g_ld_zclear_white_binds++;
+            } else if (packed_depth >= 0) {
                 slots[u] = SRV_ZPACK_BASE + packed_depth;
                 ld_fz_inc_sampled(g.zdepths[packed_depth].location, g.zdepths[packed_depth].offset, 1);   /* LD_FLOOR_ZERO */
             } else if (sampled_depth >= 0) {
@@ -26127,6 +26160,36 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                  * speculatively.  The first later texture consumer resolves
                  * the newly written pass exactly once. */
                 g.zdepths[zslot - 1].snapshot_valid = 0;
+                /* LD_ZCLEAR_READ (default on): the clear IS this zeta's new
+                 * content. With had_write 0 and no valid snapshot, a depth
+                 * texture read of a zeta that was only cleared (no depth-
+                 * writing draw since) found no zeta to prefer and bound the
+                 * colour surface at the same address instead (zeros), or
+                 * guest VRAM. God of War: Ascension renders one shadow map per
+                 * light and cascade into the atlas at 0x1550000: clear, the
+                 * casters, then 64 screen tiles into the shadow mask
+                 * 0x1D90000, each with the tile's depth bounds. A cascade with
+                 * no casters (a clear and no draws) must compare against the
+                 * cleared far depth, i.e. no shadow; reading zeros it shadowed
+                 * every pixel its tiles' depth bounds let through, and those
+                 * bounds cut that false shadow into screen rectangles: the
+                 * "squares" on the village floor. Now such a read sees the
+                 * cleared depth: a clear to 1.0 (the usual far plane) binds
+                 * the white texture (r = 1.0, no copy at all); any other clear
+                 * value resolves the snapshot of the cleared zeta like a drawn
+                 * one. LD_ZCLEAR_READ=0: as before; =2: always the snapshot. */
+                { static int zcr = -1;
+                  if (zcr < 0) { const char* e = getenv("LD_ZCLEAR_READ"); zcr = e ? atoi(e) : 1; }
+                  zdepth_t* zc = &g.zdepths[zslot - 1];
+                  zc->clear_far = 0;
+                  if (zcr) {
+                      const u32 zsv = rsx_dsp_reg(&g.rsx, M_ZSTENCIL_CLEAR);
+                      const int far1 = !zsv || (sf.depth_format == 1u ? (zsv & 0xFFFFu) == 0xFFFFu
+                                                                      : (zsv >> 8) == 0xFFFFFFu);
+                      if (zcr == 1 && far1) zc->clear_far = 1;
+                      else zc->had_write = 1;                      /* resolve the cleared depth */
+                      zc->depth_seq = ++g_ld_write_seq;            /* LD_ZREAD_RECENT: newer than older colour */
+                  } }
             }
         } else {
             if (mask & RSX_CLEAR_DEPTH)
@@ -26950,7 +27013,11 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     gp_setup();   /* GP_PULL (gpupull; nothing without GP_PULL=1) */
     { D3D12_FEATURE_DATA_D3D12_OPTIONS2 o2;   /* LD_DEPTH_BOUNDS */
       memset(&o2, 0, sizeof o2);
-      if (SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(g.dev, D3D12_FEATURE_D3D12_OPTIONS2, &o2, sizeof o2)) &&
+      /* LD_DEPTH_BOUNDS_NODEV=1 (test): act as a GPU without the bounds test
+       * (Intel UHD 6xx and others): no OPTIONS2 support, no ID3D12Device2. */
+      const char* nodev = getenv("LD_DEPTH_BOUNDS_NODEV");
+      if (!(nodev && nodev[0] == '1') &&
+          SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(g.dev, D3D12_FEATURE_D3D12_OPTIONS2, &o2, sizeof o2)) &&
           o2.DepthBoundsTestSupported &&
           SUCCEEDED(g.dev->lpVtbl->QueryInterface(g.dev, &IID_ID3D12Device2, (void**)&g_ld_dev2)))
           g_ld_depth_bounds_ok = 1;
@@ -31178,6 +31245,9 @@ presented:
                     g_ld_stats.packets_movie + g_ld_stats.packets_queue_full ? "ok" : "BAD",
                 g_ld_stats.groups_seen == ld_groups_accounted() ? "ok" : "BAD",
                 g_ld_bind_white, g_ld_bind_real, g_ld_bind_surf);
+    if (g_ld_zclear_white_binds && (g_ld_frames <= 32 || (g_ld_frames & 31) == 0))   /* LD_ZCLEAR_READ */
+        fprintf(stderr, "[zclear-read] %llu depth reads of a zeta only cleared to 1.0 (bound as 1.0) (cumulative)\n",
+                (unsigned long long)g_ld_zclear_white_binds);
     /* LD_LOAD_STATS=1 (diagnostic, off): one [load] line a second -- what the
      * area streaming costs and where: host inflates (Edge Zlib), file reads,
      * texture decodes+uploads, pipelines built/skipped -- and every 5 s

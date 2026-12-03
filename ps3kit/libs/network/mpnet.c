@@ -42,7 +42,7 @@ int mpnet_on(void)
         /* Licence rule (host\mpnet\LICENCE.md): the offline patch passes the lobby gate (Online Pass included)
          * with one word; it must never be combined with the online path. */
         const char* p = getenv("PS3_PATCHES");
-        if (s_on && p && strstr(p, "Offline Multiplayer")) {
+        if (s_on && p && strstr(p, "Offline Multiplayer (experimental)")) {   /* the gate patch only; "skip the tutorial" is allowed below */
             s_on = 0;
             printf("[mpnet] OFF: PS3_PATCHES names the Offline Multiplayer patch; online mode needs the game's own gate\n");
             fflush(stdout);
@@ -52,7 +52,8 @@ int mpnet_on(void)
          * patch is refused until someone decides it is fair. */
         if (s_on && p && *p) {
             static const char* fair[] = { "Unlock FPS", "Disable Depth of Field", "Disable Motion Blur", "Disable MLAA",
-                                          "Disable SPU MLAA - God of War: Ascension (01)" };
+                                          "Disable SPU MLAA - God of War: Ascension (01)",
+                                          "Offline Multiplayer: skip the tutorial" /* 2026-12-02: lobby word only, not a gameplay change */ };
             char list[2048]; snprintf(list, sizeof list, "%s", p);
             for (char* it = strtok(list, "|"); it && s_on; it = strtok(NULL, "|")) {
                 while (*it == ' ') it++;
@@ -141,6 +142,8 @@ static uint32_t server_ip(void)
  * players our server matched it with; nobody else. */
 static uint32_t s_peers[16];
 static int s_npeers;
+static uint64_t s_peer_seen[16];     /* when the server last named each one (2026-12-02: a full table replaces the oldest) */
+static uint64_t mp_now_ms(void);
 
 static int ip_private(uint32_t ip_be)
 {
@@ -181,6 +184,19 @@ static uint32_t s_local_ip;          /* network order; set by mpnet_http_get */
 static char     s_udp_token[40];     /* from /hello: "ok <token> <udp port>" */
 static unsigned s_udp_port;
 
+/* the private-match thread's routine requests (one every 2 s) are not logged; failures still are */
+#ifdef _WIN32
+static volatile DWORD s_pt_tid;
+static volatile DWORD s_chat_tid;      /* the text chat thread (2026-12-02): polls every 1.5 s, not logged either */
+static int http_quiet(void)
+{
+    const DWORD me = GetCurrentThreadId();
+    return (s_pt_tid && me == s_pt_tid) || (s_chat_tid && me == s_chat_tid);
+}
+#else
+static int http_quiet(void) { return 0; }
+#endif
+
 #ifdef _WIN32
 /* HTTPS (2026-11-14): PS3_MPNET_HTTPS=<name> (the launcher sets it for servers it knows have a certificate, e.g.
  * <ip-with-dashes>.sslip.io) sends every request of mpnet_http_get over HTTPS to that name, through Windows' own WinHTTP
@@ -203,8 +219,8 @@ static void local_ip_toward_server(uint32_t ip)
 
 static int https_get(const char* host, const char* path, unsigned char* out, int cap, int* status)
 {
-    wchar_t whost[256], wpath[700];
-    if (!MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, 256) || !MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 700))
+    wchar_t whost[256], wpath[1024];   /* 1024 (2026-12-02): a chat line is up to 360 bytes percent-encoded */
+    if (!MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, 256) || !MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024))
         return -1;
     int len = -1;
     HINTERNET h = WinHttpOpen(L"ps3kit-mpnet", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
@@ -231,7 +247,7 @@ static int https_get(const char* host, const char* path, unsigned char* out, int
     if (r) WinHttpCloseHandle(r);
     if (c) WinHttpCloseHandle(c);
     if (h) WinHttpCloseHandle(h);
-    mpnet_log("https GET %s -> %d, %d bytes", path, status ? *status : 0, len);
+    if (!http_quiet() || len < 0) mpnet_log("https GET %s -> %d, %d bytes", path, status ? *status : 0, len);
     return len;
 }
 #endif
@@ -294,9 +310,10 @@ int mpnet_http_get(const char* path, unsigned char* out, int cap, int* status)
         struct sockaddr_in me; socklen_t ml = sizeof me;
         if (getsockname(s, (struct sockaddr*)&me, &ml) == 0) s_local_ip = me.sin_addr.s_addr;
     }
-    char req[600];
+    char req[1200];   /* 1200 (2026-12-02): chat lines make longer paths */
     int n = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: ps3kit-mpnet\r\n\r\n",
                      path, mpnet_server_host());
+    if (n <= 0 || n >= (int)sizeof req) { mp_close(s); return -1; }
     if (send(s, req, n, 0) != n) { mp_close(s); return -1; }
     int bufcap = cap + 4096, got = 0;
     char* buf = (char*)malloc((size_t)bufcap);
@@ -321,7 +338,7 @@ int mpnet_http_get(const char* path, unsigned char* out, int cap, int* status)
         memcpy(out, buf + body, (size_t)len);
     }
     free(buf);
-    mpnet_log("http GET %s -> %d, %d bytes", path, st, len);
+    if (!http_quiet() || st != 200) mpnet_log("http GET %s -> %d, %d bytes", path, st, len);
     return len;
 }
 
@@ -570,6 +587,440 @@ void mpnet_tus_saved(const char* comm, int slot, const void* data, size_t len)
 #endif
 }
 
+/* ---- private match: Ready / Start (2026-12-02) ------------------------------------------------------------------
+ * With a party code on a server whose /hello answered "start=1" (such a server never starts the party's match by
+ * itself once every member said caps=ready), every member marks Ready and the leader (who made the code) presses
+ * Start. A thread of its own asks the server: /api/presence every 5 s until this player searches, then the signed
+ * /api/party/state every 2 s (party_parse); the presses (/api/party/ready?on=, /api/party/start: "ok .." or
+ * "no <reason>" before the state) go out on the same thread, so the game
+ * never waits. A server without "start=1" matches the party by itself as before and nothing here runs. */
+static int s_srv_ready;                  /* /hello said "start=1" */
+static char s_party_code[16];            /* A-Z 0-9, from PS3_MPNET_PARTY */
+
+int mpnet_party_on(void) { return s_srv_ready && s_party_code[0] && mpnet_on(); }
+
+#ifdef _WIN32
+static SRWLOCK s_pt_lock = SRWLOCK_INIT;
+static mpnet_party s_pt;                 /* the latest state (under s_pt_lock) */
+static uint64_t s_pt_msg_until;          /* when s_pt.msg goes away */
+static volatile long s_pt_req;           /* 1 Ready on / off, 2 Start: the newest press */
+static HANDLE s_pt_ev;
+
+static void party_msg(const char* text, int bad)   /* under s_pt_lock */
+{
+    snprintf(s_pt.msg, sizeof s_pt.msg, "%s", text);
+    s_pt.msg_bad = bad;
+    s_pt_msg_until = mp_now_ms() + 3000;
+    s_pt.seq++;
+}
+
+/* the server's reason -> one English line the panel translates (rsx_ingame_menu.h). Takes the short code ("not all
+ * ready", "need 3", words joined by _ or not) and gowa_server.py's reason_text sentences alike. */
+static void party_reason(const char* code, char* out, size_t cap)
+{
+    static const char* const k[][3] = {   /* code, the server's sentence, what is shown */
+        { "not all ready", "Waiting for everyone to be ready", "Waiting for everyone to be ready" },
+        { "not leader", "Waiting for the leader to start the match", "Waiting for the leader to start the match" },
+        { "leader not searching", "The leader is not searching yet", "The leader is not searching" },
+        { "not searching", "You are not searching in the party", "Search for a match first" },
+        { "modes differ", "Players picked different modes", "The players picked different modes" },
+        { "automatic", "Starts by itself (a player has an older version)", "An older game version is in the party: it starts by itself" },
+        { "wait", "Wait a moment", "Wait a moment" },
+        { "no party", "Not in a private party", "Not in a private party" },
+    };
+    char r[96]; size_t i = 0;
+    for (; code[i] && i < sizeof r - 1; i++) r[i] = code[i] == '_' ? ' ' : code[i];
+    r[i] = 0;
+    int n = 0;
+    if (!r[0] || !strcmp(r, "ok") || !strcmp(r, "-")) { out[0] = 0; return; }
+    if (sscanf(r, "need %d", &n) == 1 || sscanf(r, "Need %d players", &n) == 1) { snprintf(out, cap, "Need %d players", n); return; }
+    if (sscanf(r, "max %d", &n) == 1 || sscanf(r, "Too many players (at most %d)", &n) == 1) {
+        snprintf(out, cap, "Too many players (max %d)", n); return; }
+    for (size_t j = 0; j < sizeof k / sizeof k[0]; j++)
+        if (!_stricmp(r, k[j][0]) || !_stricmp(r, k[j][1])) { snprintf(out, cap, "%s", k[j][2]); return; }
+    snprintf(out, cap, "%s", r);
+}
+
+/* the server's state (gowa_server.py party_text): "party=", "leader=", "me_leader=0|1", "can_start=0|1",
+ * "reason=<text>" (one per line, or on one line before " mode="), then "member=<name> ready=0|1 [searching=0|1]" per
+ * member. p gets the members who search now; p->searching = this player is one of them (the panel shows). */
+static void party_parse(char* body, mpnet_party* p)
+{
+    const char* me = np_psnr_online_id();
+    for (char* line = body; line && *line; ) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\r' || line[len - 1] == ' ')) line[--len] = 0;
+        if (!strncmp(line, "member=", 7)) {
+            char nm[17] = ""; int r = 0, srch = 1;
+            const char* q = strstr(line, " ready=");
+            if (q) r = atoi(q + 7);
+            if ((q = strstr(line, " searching=")) != NULL) srch = atoi(q + 11);
+            if (sscanf(line + 7, "%16s", nm) == 1 && srch == 1) {
+                if (!_stricmp(nm, me)) { p->searching = 1; p->me_ready = r == 1; }
+                if (p->n < 8) { snprintf(p->name[p->n], sizeof p->name[0], "%s", nm); p->ready[p->n] = r == 1; p->n++; }
+            }
+        } else {
+            /* reason= may hold spaces: up to " mode=" (one-line form) or the line's end */
+            char* rs = !strncmp(line, "reason=", 7) ? line : strstr(line, " reason=");
+            if (rs) {
+                char* v = rs + (*rs == ' ' ? 8 : 7);
+                char* e = strstr(v, " mode=");
+                char keep = 0;
+                if (e) { keep = *e; *e = 0; }
+                party_reason(v, p->reason, sizeof p->reason);
+                p->automatic = !strcmp(p->reason, "An older game version is in the party: it starts by itself");
+                if (e) *e = keep;
+                if (rs == line) { line = nl ? nl + 1 : NULL; continue; }
+                *rs = 0;   /* the words before it */
+            }
+            char* ctx = NULL;
+            for (char* w = strtok_s(line, " ", &ctx); w; w = strtok_s(NULL, " ", &ctx)) {
+                if (!strncmp(w, "leader=", 7)) snprintf(p->leader, sizeof p->leader, "%s", strcmp(w + 7, "-") ? w + 7 : "");
+                else if (!strncmp(w, "me_leader=", 10)) p->me_leader = atoi(w + 10) == 1;
+                else if (!strncmp(w, "can_start=", 10)) p->can_start = atoi(w + 10) == 1;
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+}
+
+/* one signed request on this thread: /api/party/<what>?id=<me>&nonce=..&proof=..&party=<code><extra> */
+static int party_get(const char* what, const char* extra, char* out, int cap, int* st)
+{
+    const char* id = np_psnr_online_id();
+    char ch[200], path[420];
+    challenge_args(id, ch, sizeof ch);
+    snprintf(path, sizeof path, "/api/party/%s?id=%s%s&party=%s%s", what, id, ch, s_party_code, extra);
+    int n = mpnet_http_get(path, (unsigned char*)out, cap - 1, st);
+    if (n < 0) { out[0] = 0; return -1; }
+    out[n] = 0;
+    while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) out[--n] = 0;
+    return n;
+}
+
+static void party_send(long what)
+{
+    static char body[2048];   /* this thread only */
+    char extra[16] = "", text[64]; int st = 0, bad = 1;
+    AcquireSRWLockShared(&s_pt_lock);
+    const int on = !s_pt.me_ready;
+    ReleaseSRWLockShared(&s_pt_lock);
+    if (what == 1) snprintf(extra, sizeof extra, "&on=%d", on);
+    const int n = party_get(what == 1 ? "ready" : "start", extra, body, (int)sizeof body, &st);
+    /* 200: "ok [<mode> <players>]" (or, Ready, the state alone) then the state; a refusal is "err <text>" or
+     * "no <reason>". Else the server's one-line refusal (403 sign-in, 429 too many). */
+    char* nl = n > 0 ? strchr(body, '\n') : NULL;
+    if (nl) *nl = 0;
+    if (nl && nl > body && nl[-1] == '\r') nl[-1] = 0;
+    if (st == 200 && !strncmp(body, "err ", 4)) party_reason(body + 4, text, sizeof text);
+    else if (st == 200 && !strncmp(body, "no ", 3)) party_reason(body + 3, text, sizeof text);
+    else if (st == 200 && what == 1) {
+        snprintf(text, sizeof text, "%s", on ? "You are ready" : "You are not ready"); bad = 0;
+    } else if (st == 200 && !strncmp(body, "ok", 2)) {
+        snprintf(text, sizeof text, "Starting the match..."); bad = 0;
+    } else snprintf(text, sizeof text, "%s", n < 0 ? "The server did not answer" : "The server refused it");
+    mpnet_log("private match: %s%s -> %d %s", what == 1 ? "ready" : "start", extra, st, n > 0 ? body : "");
+    AcquireSRWLockExclusive(&s_pt_lock);
+    if (what == 1 && !bad) s_pt.me_ready = on;   /* shown at once; the next state confirms it */
+    party_msg(text, bad);
+    ReleaseSRWLockExclusive(&s_pt_lock);
+}
+
+static DWORD WINAPI party_thread(LPVOID unused)
+{
+    (void)unused;
+    s_pt_tid = GetCurrentThreadId();
+    static char body[2048];
+    int searching = 0, fails = 0, said_missing = 0;
+    for (;;) {
+        WaitForSingleObject(s_pt_ev, fails > 2 ? 15000 : searching ? 2000 : 5000);
+        const long req = InterlockedExchange(&s_pt_req, 0);
+        if (req) party_send(req);
+        int st = 0;
+        if (!searching) {   /* not signed: is this player searching at all? */
+            char path[80];
+            snprintf(path, sizeof path, "/api/presence?id=%s", np_psnr_online_id());
+            const int n = mpnet_http_get(path, (unsigned char*)body, (int)sizeof body - 1, &st);
+            if (n < 0 || st != 200) { fails++; continue; }
+            fails = 0; body[n] = 0;
+            if (!strstr(body, "\"state\": \"searching\"")) continue;
+        }
+        mpnet_party q; memset(&q, 0, sizeof q);
+        const int n = party_get("state", "", body, (int)sizeof body, &st);
+        if (n >= 0 && st == 200) { fails = 0; party_parse(body, &q); }
+        else fails++;
+        if (!q.searching && !searching && st == 200 && !said_missing++)
+            mpnet_log("private match: searching, but the server's party state does not list this player");
+        if (q.searching != searching)
+            mpnet_log("private match: %s", q.searching ? "searching in the party (Ready / Start shown)" : "no longer searching in the party");
+        searching = q.searching;
+        AcquireSRWLockExclusive(&s_pt_lock);
+        memcpy(q.msg, s_pt.msg, sizeof q.msg); q.msg_bad = s_pt.msg_bad; q.seq = s_pt.seq;
+        if (memcmp(&q, &s_pt, sizeof q)) {
+            int nr = 0; for (int i = 0; i < q.n; i++) nr += q.ready[i];
+            if (q.searching)
+                mpnet_log("private match: leader %s%s, %d of %d ready, start %s%s%s", q.leader, q.me_leader ? " (this player)" : "",
+                          nr, q.n, q.can_start ? "possible" : "not yet", q.reason[0] ? ": " : "", q.reason);
+            q.seq++;
+            s_pt = q;
+        }
+        ReleaseSRWLockExclusive(&s_pt_lock);
+    }
+}
+
+int mpnet_party_get(mpnet_party* out)
+{
+    memset(out, 0, sizeof *out);
+    if (!mpnet_party_on()) return 0;
+    AcquireSRWLockExclusive(&s_pt_lock);
+    if (s_pt.msg[0] && mp_now_ms() >= s_pt_msg_until) { s_pt.msg[0] = 0; s_pt.msg_bad = 0; s_pt.seq++; }
+    *out = s_pt;
+    ReleaseSRWLockExclusive(&s_pt_lock);
+    return out->searching;
+}
+
+void mpnet_party_press(int what)
+{
+    if (!mpnet_party_on() || (what != 1 && what != 2)) return;
+    AcquireSRWLockExclusive(&s_pt_lock);
+    const char* local = !s_pt.searching ? "Search for a match first"
+                      : what == 2 && !s_pt.me_leader ? "Only the leader can start the match" : NULL;
+    if (local) party_msg(local, 1);
+    ReleaseSRWLockExclusive(&s_pt_lock);
+    if (local) return;
+    InterlockedExchange(&s_pt_req, what);
+    if (s_pt_ev) SetEvent(s_pt_ev);
+}
+#else
+int mpnet_party_get(mpnet_party* out) { memset(out, 0, sizeof *out); return 0; }
+void mpnet_party_press(int what) { (void)what; }
+#endif
+
+/* ---- text chat (2026-12-02, user request) ------------------------------------------------------------------------
+ * In the private party while searching in it, and in the match. A thread of its own polls the signed
+ * /api/chat/poll?after=<id> (gowa_server.py chat_api, chat.py): every 1.5 s while the server names a scope ("scope
+ * party|match ..."), every 5 s while it says "scope none"; lines "msg <id> <name>: <text>". Sends are queued (at most
+ * 4 waiting) and go out on the same thread (/api/chat/send?text=<percent-encoded>), so the game never waits. A server
+ * without chat (404) stops the thread. PS3_CHAT=0 starts with chat off (the in-game menu turns it on / off). */
+static volatile long s_chat_enabled = -1;    /* -1 = not read yet (PS3_CHAT), 0 off, 1 on */
+static volatile long s_chat_srv;             /* 1 while the server answers chat */
+
+static int chat_enabled(void)
+{
+    if (s_chat_enabled < 0) { const char* e = getenv("PS3_CHAT"); s_chat_enabled = (e && e[0] == '0') ? 0 : 1; }
+    return (int)s_chat_enabled;
+}
+int  mpnet_chat_on(void) { return mpnet_on() && s_chat_srv && chat_enabled(); }
+uint64_t mpnet_now_ms(void) { return mp_now_ms(); }
+int  mpnet_chat_enabled(void) { return chat_enabled(); }
+
+#ifdef _WIN32
+#define CHAT_KEEP 8
+#define CHAT_QUEUE 4
+static SRWLOCK s_chat_lock = SRWLOCK_INIT;
+static mpnet_chat_line s_chat[CHAT_KEEP];    /* oldest first, under s_chat_lock */
+static int s_chat_n, s_chat_scope;
+static unsigned s_chat_seq;
+static char s_chat_q[CHAT_QUEUE][MPNET_CHAT_BYTES + 1];
+static int s_chat_qn;
+static HANDLE s_chat_ev;
+
+static void chat_add(uint64_t id, const char* name, const char* text, uint64_t t)   /* under s_chat_lock */
+{
+    if (s_chat_n == CHAT_KEEP) { memmove(s_chat, s_chat + 1, sizeof s_chat[0] * (CHAT_KEEP - 1)); s_chat_n--; }
+    mpnet_chat_line* l = &s_chat[s_chat_n++];
+    memset(l, 0, sizeof *l);
+    l->id = id; l->t_ms = t;
+    snprintf(l->name, sizeof l->name, "%s", name);
+    snprintf(l->text, sizeof l->text, "%s", text);
+    s_chat_seq++;
+}
+
+static void chat_system(const char* text)   /* a line from this game itself (a refusal): no name */
+{
+    AcquireSRWLockExclusive(&s_chat_lock);
+    chat_add(0, "", text, mp_now_ms());
+    ReleaseSRWLockExclusive(&s_chat_lock);
+}
+
+/* one signed request: /api/chat/<what>?id=<me>&nonce=..&proof=..<extra> */
+static int chat_get(const char* what, const char* extra, char* out, int cap, int* st)
+{
+    const char* id = np_psnr_online_id();
+    char ch[200], path[1000];   /* a line of 240 bytes is up to 720 percent-encoded */
+    challenge_args(id, ch, sizeof ch);
+    snprintf(path, sizeof path, "/api/chat/%s?id=%s%s%s", what, id, ch, extra);
+    int n = mpnet_http_get(path, (unsigned char*)out, cap - 1, st);
+    if (n < 0) { out[0] = 0; return -1; }
+    out[n] = 0;
+    return n;
+}
+
+static void chat_send_one(const char* text)
+{
+    static const char hx[] = "0123456789ABCDEF";
+    char extra[16 + 3 * MPNET_CHAT_BYTES + 1], body[256]; int st = 0;
+    size_t o = (size_t)snprintf(extra, sizeof extra, "&text=");
+    for (const unsigned char* p = (const unsigned char*)text; *p && o + 4 < sizeof extra; p++) {
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || strchr("-_.~", *p))
+            extra[o++] = (char)*p;
+        else { extra[o++] = '%'; extra[o++] = hx[*p >> 4]; extra[o++] = hx[*p & 15]; }
+    }
+    extra[o] = 0;
+    const int n = chat_get("send", extra, body, (int)sizeof body, &st);
+    { size_t bl = n > 0 ? strlen(body) : 0; while (bl && (body[bl - 1] == '\n' || body[bl - 1] == '\r')) body[--bl] = 0; }
+    if (st == 200 && !strncmp(body, "ok", 2)) { mpnet_log("chat: message sent (%u chars)", (unsigned)strlen(text)); return; }
+    char why[96];
+    if (st == 200 && !strncmp(body, "err ", 4)) snprintf(why, sizeof why, "%s", body + 4);
+    else if (st == 429) snprintf(why, sizeof why, "Slow down");
+    else snprintf(why, sizeof why, "%s", n < 0 ? "The server did not answer" : "The server refused it");
+    mpnet_log("chat: message not sent -> %d %s", st, why);
+    chat_system(why);
+}
+
+static DWORD WINAPI chat_thread(LPVOID unused)
+{
+    (void)unused;
+    s_chat_tid = GetCurrentThreadId();
+    static char body[8192];
+    unsigned long long after = 0;
+    int fails = 0, first = 1, scope = 0;
+    char skey[48] = "";   /* the server's "scope ..." line last time */
+    for (;;) {
+        WaitForSingleObject(s_chat_ev, !chat_enabled() ? 5000 : fails > 2 ? 15000 : scope ? 1500 : 5000);
+        if (!chat_enabled()) continue;
+        for (;;) {   /* the queued messages, oldest first */
+            char text[MPNET_CHAT_BYTES + 1];
+            AcquireSRWLockExclusive(&s_chat_lock);
+            const int have = s_chat_qn > 0;
+            if (have) { memcpy(text, s_chat_q[0], sizeof text); memmove(s_chat_q[0], s_chat_q[1], sizeof s_chat_q[0] * (CHAT_QUEUE - 1)); s_chat_qn--; }
+            ReleaseSRWLockExclusive(&s_chat_lock);
+            if (!have) break;
+            chat_send_one(text);
+        }
+        char extra[32]; int st = 0;
+        snprintf(extra, sizeof extra, "&after=%llu", after);
+        const int n = chat_get("poll", extra, body, (int)sizeof body, &st);
+        if (st == 404) {   /* "not found" = an older server; "chat off" = a server without chat */
+            mpnet_log("chat: this server has no text chat");
+            InterlockedExchange(&s_chat_srv, 0);
+            s_chat_tid = 0;
+            return 0;
+        }
+        if (n < 0 || st != 200) { fails++; continue; }
+        fails = 0;
+        int new_scope = 0; unsigned long long last = 0; unsigned got = 0;
+        const uint64_t now = mp_now_ms();
+        AcquireSRWLockExclusive(&s_chat_lock);
+        for (char* line = body; line && *line; ) {
+            char* nl = strchr(line, '\n');
+            if (!nl && n >= (int)sizeof body - 1) break;   /* review: a reply cut at the buffer's end: its last line is partial */
+            if (nl) *nl = 0;
+            size_t len = strlen(line);
+            while (len && line[len - 1] == '\r') line[--len] = 0;
+            unsigned long long id = 0; int off = 0;
+            if (!strncmp(line, "scope ", 6)) {
+                new_scope = !strncmp(line + 6, "party", 5) ? 1 : !strncmp(line + 6, "match", 5) ? 2 : 0;
+                if (strncmp(line, skey, sizeof skey - 1)) {   /* a new party / match: what was said before is history */
+                    first = 1;
+                    if (skey[0]) { s_chat_n = 0; s_chat_seq++; }   /* review: the last party's lines are not this match's */
+                    snprintf(skey, sizeof skey, "%s", line);
+                }
+            }
+            else if (sscanf(line, "last %llu", &last) == 1) {}
+            else if (sscanf(line, "msg %llu %n", &id, &off) == 1 && off > 0) {
+                char* colon = strstr(line + off, ": ");
+                if (colon && id > after) {
+                    *colon = 0;
+                    /* the first poll brings the scope's history: kept (shown while typing) but not faded in */
+                    chat_add(id, line + off, colon + 2, first ? 0 : now);
+                    after = id; got++;
+                }
+            }
+            line = nl ? nl + 1 : NULL;
+        }
+        if (last && last < after) after = last;   /* the server restarted with lower ids */
+        if (new_scope != s_chat_scope) { s_chat_scope = new_scope; s_chat_seq++; }
+        ReleaseSRWLockExclusive(&s_chat_lock);
+        if (new_scope != scope)
+            mpnet_log("chat: %s", new_scope == 1 ? "party chat" : new_scope == 2 ? "match chat" : "not in a party or match");
+        scope = new_scope;
+        first = 0;
+        if (got) mpnet_log("chat: %u new message(s)", got);
+    }
+}
+
+int mpnet_chat_get(mpnet_chat_line* out, int max, unsigned* seq)
+{
+    int n = 0;
+    if (seq) *seq = 0;
+    if (!mpnet_chat_on() || max <= 0) return 0;
+    AcquireSRWLockShared(&s_chat_lock);
+    const int from = s_chat_n > max ? s_chat_n - max : 0;
+    for (int i = from; i < s_chat_n; i++) out[n++] = s_chat[i];
+    if (seq) *seq = s_chat_seq;
+    ReleaseSRWLockShared(&s_chat_lock);
+    return n;
+}
+
+int mpnet_chat_scope(void)
+{
+    if (!mpnet_chat_on()) return 0;
+    AcquireSRWLockShared(&s_chat_lock);
+    const int s = s_chat_scope;
+    ReleaseSRWLockShared(&s_chat_lock);
+    return s;
+}
+
+int mpnet_chat_send(const char* text)
+{
+    if (!mpnet_chat_on() || !text) return 0;
+    char t[MPNET_CHAT_BYTES + 1]; size_t o = 0;
+    for (const char* p = text; *p && o < MPNET_CHAT_BYTES; p++) t[o++] = ((unsigned char)*p < 32) ? ' ' : *p;
+    if (((unsigned char)text[o] & 0xC0) == 0x80) {   /* cut inside a UTF-8 letter: that letter goes */
+        while (o && ((unsigned char)t[o - 1] & 0xC0) == 0x80) o--;
+        if (o && (unsigned char)t[o - 1] >= 0xC0) o--;
+    }
+    while (o && t[o - 1] == ' ') o--;
+    t[o] = 0;
+    { size_t i = 0; while (t[i] == ' ') i++; if (!t[i]) return 0; }
+    AcquireSRWLockExclusive(&s_chat_lock);
+    const int scope = s_chat_scope, ok = s_chat_qn < CHAT_QUEUE && scope;
+    if (ok) memcpy(s_chat_q[s_chat_qn++], t, sizeof t);
+    ReleaseSRWLockExclusive(&s_chat_lock);
+    if (!scope) { chat_system("Not in a party or match"); return 0; }
+    if (!ok) { chat_system("Slow down"); return 0; }
+    if (s_chat_ev) SetEvent(s_chat_ev);
+    return 1;
+}
+
+void mpnet_chat_enable(int on)
+{
+    if (s_chat_enabled < 0) chat_enabled();
+    InterlockedExchange(&s_chat_enabled, on ? 1 : 0);
+    mpnet_log("chat: %s", on ? "on" : "off");
+    if (s_chat_ev) SetEvent(s_chat_ev);
+}
+
+static void chat_start(void)
+{
+    if (!chat_enabled()) mpnet_log("chat: off (PS3_CHAT=0); the in-game menu can turn it on");
+    s_chat_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    InterlockedExchange(&s_chat_srv, 1);
+    HANDLE h = s_chat_ev ? CreateThread(NULL, 0, chat_thread, NULL, 0, NULL) : NULL;
+    if (h) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(h); }
+    else { InterlockedExchange(&s_chat_srv, 0); mpnet_log("chat: no thread (text chat off)"); }
+}
+#else
+int  mpnet_chat_get(mpnet_chat_line* out, int max, unsigned* seq) { (void)out; (void)max; if (seq) *seq = 0; return 0; }
+int  mpnet_chat_scope(void) { return 0; }
+int  mpnet_chat_send(const char* text) { (void)text; return 0; }
+void mpnet_chat_enable(int on) { s_chat_enabled = on ? 1 : 0; }
+static void chat_start(void) {}
+#endif
+
 /* ---- init (no guest memory pokes: the game's licence checks stay as shipped, see host\mpnet\LICENCE.md) ---- */
 void mpnet_init(void)
 {
@@ -599,13 +1050,19 @@ void mpnet_init(void)
     { const char* e = getenv("PS3_MPNET_PARTY"); size_t n = 0;
       if (e) for (; *e && n < 12; e++) { char c = *e; if (c >= 'a' && c <= 'z') c -= 32;
                                          if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { if (!n) { strcpy(party, "&party="); n = 0; } party[7 + n++] = c; party[7 + n] = 0; } }
-      if (n) mpnet_log("private party code %s", party + 7); }
+      if (n) { mpnet_log("private party code %s", party + 7); snprintf(s_party_code, sizeof s_party_code, "%s", party + 7); } }
     char lan[40] = "";
     if (s_local_ip) {
         const uint8_t* b = (const uint8_t*)&s_local_ip;
         snprintf(lan, sizeof lan, "&lan=%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
     }
-    snprintf(path, sizeof path, "/hello?id=%s&port=%u%s%s%s", np_psnr_online_id(), (unsigned)np_psnr_p2p_port(), ch, party, lan);
+    /* caps=ready (2026-12-02): this exe has Ready / Start for private matches (Windows: the thread below) */
+#ifdef _WIN32
+    const char* caps = "&caps=ready";
+#else
+    const char* caps = "";
+#endif
+    snprintf(path, sizeof path, "/hello?id=%s&port=%u%s%s%s%s", np_psnr_online_id(), (unsigned)np_psnr_p2p_port(), ch, party, lan, caps);
     int n = mpnet_http_get(path, body, (int)sizeof body - 1, &st);
     /* internet play (2026-11-13): "ok <token> <udp port>" -> the game socket sends the token to that UDP port
      * (mpnet_udp_probe), so the server sees this PC's outside address + port behind a home router. */
@@ -617,7 +1074,23 @@ void mpnet_init(void)
             s_udp_port = up;
             mpnet_log("address probe: udp port %u", up);
         }
+        /* "ok <token> <udp port> start=1" (gowa_server.py; " ready=1" taken too): the server waits for the party leader's Start (older exes ignore it) */
+        if (caps[0] && (strstr((const char*)body, " start=1") || strstr((const char*)body, " ready=1"))) s_srv_ready = 1;
     }
+    if (s_party_code[0]) {
+#ifdef _WIN32
+        const char* how = "this server starts the party's match by itself (no Ready / Start)";
+        if (s_srv_ready) {
+            s_pt_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+            HANDLE h = s_pt_ev ? CreateThread(NULL, 0, party_thread, NULL, 0, NULL) : NULL;
+            if (h) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(h);
+                     how = "Ready / Start on (everyone presses Ready, then the leader presses Start)"; }
+            else { s_srv_ready = 0; how = "no thread for Ready / Start (the leader's Start cannot be sent)"; }
+        }
+        mpnet_log("private match: %s", how);
+#endif
+    }
+    chat_start();   /* text chat (2026-12-02): party + match; stops by itself on a server without chat */
 }
 
 /* The server's answer to /peer?id=<online id>: "<a.b.c.d> <port>". 0 on success, ip in host order. */
@@ -645,7 +1118,7 @@ void mpnet_udp_probe(uintptr_t host_fd)
  * server's UDP port as "MPR1" + token + peer name + payload; the server forwards them (same match only) as "MPR2" +
  * sender name + payload, which arrive here looking like they came from that peer's own address. PS3_MPNET_RELAY=1
  * relays every peer from the start (tests). */
-typedef struct { char name[17]; uint32_t ip_be; uint16_t port; int relay; uint64_t first_send, last_recv; } mp_rpeer;
+typedef struct { char name[17]; uint32_t ip_be; uint16_t port; int relay; uint64_t first_send, last_recv, noted; } mp_rpeer;
 static mp_rpeer s_rpeers[16];
 static int s_nrpeers;
 
@@ -670,12 +1143,17 @@ static void rpeer_note(const char* name, uint32_t ip_be, uint16_t port)
     mp_rpeer* p = NULL;
     for (int i = 0; i < s_nrpeers; i++) if (!strcmp(s_rpeers[i].name, name)) p = &s_rpeers[i];
     if (!p) {
-        if (s_nrpeers >= (int)(sizeof s_rpeers / sizeof s_rpeers[0])) return;
-        p = &s_rpeers[s_nrpeers++];
+        if (s_nrpeers >= (int)(sizeof s_rpeers / sizeof s_rpeers[0])) {
+            /* 2026-12-02: full (16 players over a long session): reuse the one named longest ago, not one of this
+             * match (they were all named just now), instead of leaving the new player without the relay */
+            p = &s_rpeers[0];
+            for (int i = 1; i < s_nrpeers; i++) if (s_rpeers[i].noted < p->noted) p = &s_rpeers[i];
+            mpnet_log("relay: peer table full, %s replaces %s", name, p->name);
+        } else p = &s_rpeers[s_nrpeers++];
         memset(p, 0, sizeof *p);
         snprintf(p->name, sizeof p->name, "%s", name);
     }
-    p->ip_be = ip_be; p->port = port; p->first_send = 0; p->last_recv = 0;
+    p->ip_be = ip_be; p->port = port; p->first_send = 0; p->last_recv = 0; p->noted = mp_now_ms();
     p->relay = relay_forced();
     if (p->relay) mpnet_log("relay: %s through the server from the start (PS3_MPNET_RELAY)", name);
 }
@@ -756,7 +1234,10 @@ int mpnet_peer_lookup(const char* online_id, uint32_t* ip, uint16_t* port)
         return -1;
     uint32_t v = (a << 24) | (b << 16) | (c << 8) | d;
     uint32_t be = htonl(v);
-    if (!mpnet_ip_allowed(be)) {
+    int known = -1;
+    for (int i = 0; i < s_npeers; i++) if (s_peers[i] == be) known = i;
+    if (known >= 0) s_peer_seen[known] = mp_now_ms();   /* named again: kept longest */
+    else if (!mpnet_ip_allowed(be)) {
         /* A peer on another PC, named by our signed-in server. Internet play (2026-11-13): an outside address is fine
          * too (the server saw that player's own game socket there); never loopback-like, multicast or broadcast
          * addresses from the server, and PS3_MPNET_LAN_ONLY=1 keeps the old home-network-only rule. */
@@ -765,7 +1246,15 @@ int mpnet_peer_lookup(const char* online_id, uint32_t* ip, uint16_t* port)
         if (q[0] == 0 || q[0] >= 224 || (lan_only && !ip_private(be))) {
             mpnet_log("peer %s at %s refused", online_id, body); return -1;
         }
-        if (s_npeers < (int)(sizeof s_peers / sizeof s_peers[0])) s_peers[s_npeers++] = be;
+        /* 2026-12-02: a full table (16 players over a long session) replaces the one named longest ago instead of
+         * leaving the new player out; this match's players were all named just now */
+        int slot = s_npeers;
+        if (slot >= (int)(sizeof s_peers / sizeof s_peers[0])) {
+            slot = 0;
+            for (int i = 1; i < s_npeers; i++) if (s_peer_seen[i] < s_peer_seen[slot]) slot = i;
+        }
+        s_peers[slot] = be; s_peer_seen[slot] = mp_now_ms();
+        if (slot == s_npeers) s_npeers++;
         mpnet_log("peer %s at %u.%u.%u.%u:%u allowed (named by the server)", online_id, a, b, c, d, p);
     }
     *ip = v; *port = (uint16_t)p;

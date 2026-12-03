@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.1 (beta), 2026-12-03
+
+### Fix: crash at start on some GPUs (Intel)
+0.2.0 closed right after the start (error 3221225477) on graphics cards without the "depth bounds test"
+feature, for example many Intel UHD / Iris GPUs. It happened while the game prepared its shaders, before the
+title screen. Fixed: on those cards the game now skips that feature and starts normally.
+
+### Online multiplayer
+- **Private matches (match code):** the match no longer starts by itself. Every player presses **Ready**
+  (keyboard F6, controller SELECT + L1, or the in-game menu), and the player who made the code presses
+  **Start** (F7, SELECT + R1) once everyone is ready. A small panel shows who is in the party and who is ready.
+- **3-player private matches** now work (2 to 8 players).
+- **Text chat** in the party and in the match: press **T** to type, Enter sends, Esc closes. Messages show at
+  the bottom left. Can be switched off in the launcher (Online page) or the in-game menu (Chat).
+- **Skip the multiplayer tutorial** is now on by default, and it is allowed online.
+- More reliable matches when players join and leave.
+
+Ready / Start and chat need a server running the latest gowa-community-server version.
+
+### Fixes
+- **Floor squares:** the moonlit floors (for example in the Village of Kirra) no longer break into hard-edged
+  squares.
+- **Tower of Delphi sky** is blue again (it was orange).
+- **Ambient occlusion (option):** no more black lines and dots on characters; the effect is softer by default.
+
+### Controller options
+Two new switches on the launcher's Controls page:
+- **Alternative controller driver:** try it if your controller is not found or drops out.
+- **Vibration:** on by default; switch it off if you don't want rumble.
+
+### Known issues
+- Voice chat is not in this release yet (it is hidden in the menus).
+- After Continue in the first Megaera fight, Kratos may appear without his head and wrist chains; a new game is fine.
+
 ## 0.2.0 (beta), 2026-11-22
 
 ### Big performance update
