@@ -11,6 +11,13 @@
 >
 > BilalReloaded
 
+> **VetTV-Studios fork:** This repository is a VetTV-Studios continuation fork of
+> [bc160201983/GoW-Ascension-Recomp](https://github.com/bc160201983/GoW-Ascension-Recomp), created after the
+> message above. Original port by BilalReloaded and contributors (see LICENSE and credits below; the
+> YouTube/Patreon badges above remain the original author's). This fork's launcher checks **this**
+> repository's releases for updates. Until this fork publishes its first release, the upstream
+> ready-to-play downloads remain on the upstream repository.
+
 This is the source code of the PC port of the PS3 game **God of War: Ascension** (BCES01741, Europe, version 1.00).
 
 It is a **static recompilation**, not an emulator. Tools in this repository translate the game's PowerPC (PPU) and SPU machine code into C and C++ ahead of time. That code is then compiled into a normal Windows program. A runtime supplies the PS3 system libraries, and a Direct3D 12 renderer draws the RSX graphics work.
