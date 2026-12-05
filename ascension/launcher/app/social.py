@@ -6,10 +6,10 @@ The icons are drawn here with Pillow, so no image files ship with them.
 import webbrowser
 
 POSTER = 'BilalReloaded'
-POSTED_BY = f'Port by {POSTER}'
+POSTED_BY = f'Port by {POSTER} · VetTV-Studios fork'
 LINKS = (
     ('youtube', 'YouTube', 'https://www.youtube.com/@BilalReloaded'),
-    ('github', 'GitHub', 'https://github.com/bc160201983'),
+    ('github', 'GitHub (this fork)', 'https://github.com/VetTV-Studios/GoW-Ascension-Recomp'),
     ('patreon', 'Patreon', 'https://www.patreon.com/cw/bilalreloaded'),
 )
 

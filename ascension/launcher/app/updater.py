@@ -9,9 +9,9 @@ in updates\\backup-<old version>\\. Saves (gamedata\\), the prepared disc
 (work\\), the settings (%APPDATA%) and the bundled Python (runtime\\) are never
 written.
 
-The repository is private, so GitHub serves its releases only to an account
-with access: the token is GH_TOKEN / GITHUB_TOKEN, the launcher's update_token
-setting, or the GitHub CLI's (`gh auth token`).
+The repository is public; a token (GH_TOKEN / GITHUB_TOKEN, the launcher's
+update_token setting, or the GitHub CLI's `gh auth token`) only raises
+GitHub's rate limits.
 """
 
 import hashlib
@@ -28,7 +28,7 @@ from .config import ROOT, VERSION
 
 # The repository's current name: the old one (GoW-Ascension-PC-Port) only redirects, and the redirect
 # loses the token, so a private repository answered "not found" (found 2026-11-11).
-REPO = 'bc160201983/GoW-Ascension-Recomp'   # the public repository (2026-11-14)
+REPO = 'VetTV-Studios/GoW-Ascension-Recomp'   # this fork's update channel (upstream: bc160201983/GoW-Ascension-Recomp)
 API = f'https://api.github.com/repos/{REPO}'
 RELEASES_PAGE = f'https://github.com/{REPO}/releases/latest'
 INSTALL = ROOT.parent.parent       # the release folder: the launcher exe, runtime\, ascension-recomp\

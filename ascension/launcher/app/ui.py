@@ -2144,7 +2144,7 @@ class Launcher(Look):
             link.bind('<Button-1>', lambda _e, u=url: webbrowser.open(u))
             self.row(f, title, link)
         self.section(f, tr('Links'))
-        for title, url in ((tr('This project'), 'https://github.com/arnaldolima1/gow-ascension-pc'),
+        for title, url in ((tr('This project'), 'https://github.com/VetTV-Studios/GoW-Ascension-Recomp'),
                            ('ps3recomp (sp00nznet)', 'https://github.com/sp00nznet/ps3recomp'),
                            ('SpartanPort (FelipePrado0)', 'https://github.com/FelipePrado0/SpartanPort'),
                            (tr("RPCS3's game patches"), 'https://wiki.rpcs3.net/index.php?title=Help:Game_Patches')):
@@ -2152,7 +2152,7 @@ class Launcher(Look):
             link.bind('<Button-1>', lambda _e, u=url: webbrowser.open(u))
             self.row(f, title, link)
         self.section(f, tr('Credits'))
-        self.note(f, tr('By Arnaldo Lima, with the ps3recomp runtime by sp00nznet and contributors. '
+        self.note(f, tr('By Arnaldo Lima; maintained as a VetTV-Studios fork, with the ps3recomp runtime by sp00nznet and contributors. '
                         "Launcher in the style of SpartanPort's (FelipePrado0). RPCS3 game patches by their "
                         'authors (RPCS3 patch database). Cinzel typeface (SIL Open Font License).'), top=4)
         self.note(f, tr('God of War is a trademark of Sony Interactive Entertainment. A non-profit fan '

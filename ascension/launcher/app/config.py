@@ -345,7 +345,7 @@ DEFAULTS = {
     'sound_mix_104': '0',   # the 1.04 sound mix (app/upd104.py), from the player's own update package
     'update_pkg': '',       # that package: the official 1.04 update .pkg (US or EU)
     'check_updates': '1',   # ask GitHub for a newer release at start (app/updater.py)
-    'update_token': '',     # a GitHub token: the repository is private
+    'update_token': '',     # optional GitHub token (raises API rate limits; repo is public)
     # Community online multiplayer (Online page; app/game.py online_environment)
     'online': '0', 'online_server': '', 'online_name': '', 'online_port': '3658', 'online_party': '',
     'online_exe': '',       # the online build while it is separate from game_exe; '' = game_exe
